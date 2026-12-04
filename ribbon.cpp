@@ -1,9 +1,9 @@
 // ============================================================================
-//  Ribbon 2.1 - A native Windows 11 music sketchpad & step sequencer
-//  Single-file Win32 + WinMM C++17 studio. MIT licensed.
+//  Ribbon Studio - A native Windows 11 music sketchpad & step sequencer
+//  Native Win32 + WinMM C++17 studio. MIT licensed.
 //
 //  Features:
-//    - 8 synthesised tracks (Kick, Snare, Hat, Clap, Bass, Keys, Pad, Lead)
+//    - 15 synthesized instruments, four sound packs, a melody editor and master mixer
 //    - Per-track Volume, Pan, Resonant Filter Tone, Decay, Mute & Solo
 //    - 4 switchable patterns (A/B/C/D) + Song Chain mode + Swing groove
 //    - Master Stereo Reverb, Tempo-Synced Ping-Pong Delay & Soft Limiter
@@ -21,16 +21,19 @@
 //
 //  Build (MinGW-w64):
 //    windres ribbon.rc -O coff -o ribbon.res
-//    g++ -std=c++17 -O2 -mwindows -municode ribbon.cpp ribbon.res -o Ribbon.exe -lwinmm -lgdi32 -luser32 -lcomdlg32 -lshell32
+//    g++ -std=c++17 -O2 -mwindows -municode ribbon.cpp ribbon.res -o Ribbon.exe -lwinmm -lgdi32 -luser32 -lcomdlg32 -lshell32 -lcomctl32
 // ============================================================================
 
+#ifndef UNICODE
 #define UNICODE
+#endif
 #define _UNICODE
 #define _CRT_SECURE_NO_WARNINGS
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 
 #include <windows.h>
+#include <objbase.h>
 #include <windowsx.h>
 #include <commdlg.h>
 #include <mmsystem.h>
@@ -58,8 +61,8 @@
 
 static const int    SR         = 44100;
 static const int    STEPS      = 16;
-static const int    MAXCH      = 8;
-static const int    MAXPAT     = 4;
+static const int    MAXCH      = 15;
+static const int    MAXPAT     = 8;
 static const int    MAXVOICE   = 64;
 static const int    MAXUNDO    = 32;
 static const int    MIN_OFF    = -24;
@@ -67,10 +70,11 @@ static const int    MAX_OFF    = 35;  // 5 full octaves (C..B) relative to track
 static const double PI         = 3.14159265358979323846;
 static const double PI2        = 6.28318530717958647692;
 
-enum Kind { KICK, SNARE, HAT, CLAP, BASS, KEYS, PAD, LEAD, NKIND };
+enum Kind { KICK, SNARE, HAT, CLAP, BASS, KEYS, PAD, LEAD, OPEN_HAT, LOW_HAT, PERC, HIGH_KICK, REESE, GLASS, EP, NKIND };
 
 static const wchar_t* kKindName[NKIND] = {
-    L"Kick", L"Snare", L"Hat", L"Clap", L"Bass", L"Keys", L"Pad", L"Lead"
+    L"Low Kick", L"Snare", L"Hi Hat", L"Clap", L"Sub Bass", L"Keys", L"Warm Pad", L"Saw Lead",
+    L"Open Hat", L"Low Hat", L"Percussion", L"High Kick", L"Reese Bass", L"Glass Pluck", L"Electric Piano"
 };
 
 static const COLORREF kKindColor[NKIND] = {
@@ -81,14 +85,15 @@ static const COLORREF kKindColor[NKIND] = {
     RGB(122, 178, 255), // Bass  - sky blue
     RGB(244, 224, 196), // Keys  - warm cream
     RGB(178, 146, 255), // Pad   - lavender
-    RGB(255, 150, 206)  // Lead  - pink
+    RGB(255, 150, 206), RGB(113,211,204), RGB(97,180,160), RGB(232,168,92),
+    RGB(255,146,126), RGB(119,156,238), RGB(169,228,250), RGB(250,209,158)
 };
 
 static const wchar_t* kNoteNames[12] = {
     L"C", L"C#", L"D", L"D#", L"E", L"F", L"F#", L"G", L"G#", L"A", L"A#", L"B"
 };
 
-static inline bool isDrum(int kind) { return kind <= CLAP; }
+static inline bool isDrum(int kind) { return kind <= CLAP || (kind >= OPEN_HAT && kind <= HIGH_KICK); }
 
 enum ScaleType { SC_MINOR, SC_MAJOR, SC_PENTA, SC_PHRYG, SC_FREE, SC_CUSTOM, NSCALE };
 static const wchar_t* kScaleName[NSCALE] = {
@@ -130,7 +135,7 @@ static int countMaskBits(unsigned m) {
 }
 
 static int channelRootMidi(int kind) {
-    if (kind == BASS) return 36; // C2
+    if (kind == BASS || kind == REESE) return 36; // C2
     if (kind == PAD)  return 48; // C3
     if (kind == KEYS) return 60; // C4
     return 60;                   // Lead C4
@@ -143,20 +148,32 @@ static int channelBaseOct(int kind) {
 static void midiNoteName(int midi, wchar_t* out, size_t n) {
     int note = ((midi % 12) + 12) % 12;
     int oct = (midi / 12) - 1;
-    swprintf(out, n, L"%s%d", kNoteNames[note], oct);
+    swprintf(out, n, L"%ls%d", kNoteNames[note], oct);
 }
 
+#include "beat_core.h"
+#include <atomic>
+#include <filesystem>
+#include <thread>
+
 struct PatternTrack {
+    beat::Step detail[32];
+    std::array<unsigned char,32> attenuation; // Percentage below the channel fader at each step.
     unsigned    steps;       // bit i = active
     unsigned    accents;     // bit i = accented velocity
-    signed char off[STEPS];  // semitone offset from channel root (C)
+    signed char off[STEPS * 2];  // semitone offset from channel root (C)
 };
 
 struct Pattern {
+    int bars;
     PatternTrack tr[MAXCH];
 };
 
 struct ChannelMix {
+    beat::SamplePtr sample;
+    float echoSend, spaceSend, drive;
+    bool reverse;
+    int fitBeats;
     int   kind;
     bool  on;      // audible (not muted)
     bool  solo;    // soloed
@@ -166,16 +183,24 @@ struct ChannelMix {
     float decay;   // 0..1 (envelope decay multiplier)
 };
 
+#include "arrangement.h"
+#include "midi_learn.h"
+
 struct Project {
+    MidiBindings bindings;
+    Arrangement arrangement;
+    int beats;
     int        tempo;      // 40..240 BPM
     float      swing;      // 0..0.60
     int        scale;      // ScaleType
     int        rootKey;    // 0..11 (C..B)
     unsigned   customMask; // 12-bit allowed pitch classes for SC_CUSTOM
+    int        soundPack; // 0 is the original palette; 1..4 select the studio packs
+    float      filter, punch;
     float      master;     // 0..1
     float      reverbMix;  // 0..1
     float      delayMix;   // 0..1
-    int        curPat;     // 0..3 (A..D)
+    int        curPat;     // 0..7 (A..H)
     bool       songMode;   // chain A->B->C->D
     ChannelMix ch[MAXCH];
     Pattern    pat[MAXPAT];
@@ -245,17 +270,26 @@ static const wchar_t* kPresetNames[] = {
 static const int kNumPresets = 5;
 
 static void resetMixDefaults(Project& p) {
+    p.bindings={};
+    p.beats = 4;
+    p.arrangement = Arrangement{};
     p.tempo      = 92;
     p.swing      = 0.14f;
     p.scale      = SC_MINOR;
     p.rootKey    = 0; // C
     p.customMask = buildScaleMask(SC_MINOR, 0);
+    p.soundPack = 0;
+    p.filter = 1.0f; p.punch = 0.0f;
     p.master     = 0.84f;
     p.reverbMix  = 0.24f;
     p.delayMix   = 0.18f;
     p.curPat     = 0;
     p.songMode   = false;
     for (int i = 0; i < MAXCH; ++i) {
+        p.ch[i] = {};
+        float send = i==KICK?.04f:i==BASS?.12f:i==HAT?.25f:.72f;
+        p.ch[i].echoSend = p.ch[i].spaceSend = send;
+        p.ch[i].vol = 0.64f;
         p.ch[i].kind  = i;
         p.ch[i].on    = true;
         p.ch[i].solo  = false;
@@ -274,6 +308,7 @@ static void resetMixDefaults(Project& p) {
         }
     }
     memset(p.pat, 0, sizeof(p.pat));
+    for (auto& pattern : p.pat) pattern.bars = 1;
 }
 
 static void loadPreset(Project& p, int idx) {
@@ -349,6 +384,10 @@ static void loadPreset(Project& p, int idx) {
 // ---------------------------------------------------------------------------
 
 struct Voice {
+    beat::SamplePtr sample;
+    double cursor, stride;
+    int inputKey;
+    int gateFrames, release;
     bool   active;
     int    kind;
     float  pan;
@@ -365,6 +404,7 @@ struct Voice {
     double svfLow;
     double svfBand;
     double hpState;
+    double colorDrive, overtone, detune;
     bool   accent;
 };
 
@@ -478,17 +518,20 @@ struct StereoReverb {
     }
 };
 
+#include "hardware_midi.inl"
 struct SynthEngine {
     Voice        voices[MAXVOICE];
     StereoDelay  delay;
     StereoReverb reverb;
     unsigned     noiseState;
+    double filterL = 0, filterR = 0;
 
     float        scopeBuf[256];
     int          scopePos;
     float        meterL;
     float        meterR;
     float        chPulse[MAXCH];
+    double laneGain[MAXCH];
 
     SynthEngine() : noiseState(2463534242u), scopePos(0), meterL(0.0f), meterR(0.0f) {
         clearVoices();
@@ -497,11 +540,13 @@ struct SynthEngine {
     }
 
     void clearVoices() {
+        std::fill_n(laneGain, MAXCH, 1.0);
         for (int i = 0; i < MAXVOICE; ++i) voices[i].active = false;
     }
 
     void resetAll() {
         clearVoices();
+        filterL = filterR = 0;
         delay.clear();
         reverb.clear();
         meterL = meterR = 0.0f;
@@ -515,7 +560,7 @@ struct SynthEngine {
         return (double)noiseState / 2147483648.0 - 1.0;
     }
 
-    void spawn(int kind, double midiNote, double amp, float pan, float tone, float decayKnob, bool accent) {
+    Voice& spawn(int kind, double midiNote, double amp, float pan, float tone, float decayKnob, bool accent, int pack) {
         int slot = -1;
         double minEnv = 1e9;
         int steal = 0;
@@ -526,7 +571,8 @@ struct SynthEngine {
         if (slot < 0) slot = steal;
 
         Voice& v = voices[slot];
-        memset(&v, 0, sizeof(Voice));
+        v = {};
+        v.inputKey=-1;
         v.active = true;
         v.kind   = kind;
         v.pan    = std::clamp(pan, -1.0f, 1.0f);
@@ -540,6 +586,13 @@ struct SynthEngine {
         v.res = 0.55;
 
         switch (kind) {
+        case OPEN_HAT: v.inc = 5100; v.decayRate = 3.7 * dMul; break;
+        case LOW_HAT: v.inc = 1800; v.decayRate = 20 * dMul; break;
+        case HIGH_KICK: v.inc = 205; v.decayRate = 8 * dMul; break;
+        case PERC: v.inc = 318; v.decayRate = 9 * dMul; break;
+        case REESE: v.inc = f0; v.decayRate = 1.55 * dMul; break;
+        case GLASS: v.inc = f0; v.decayRate = 3.4 * dMul; break;
+        case EP: v.inc = f0; v.decayRate = 1.25 * dMul; break;
         case KICK:  v.inc = 155.0;  v.decayRate = 5.8 * dMul;  v.res = 0.70; break;
         case SNARE: v.inc = 195.0;  v.decayRate = 11.5 * dMul; v.res = 0.70; break;
         case HAT:   v.inc = 3800.0; v.decayRate = 34.0 * dMul; v.res = 0.80; break;
@@ -549,17 +602,39 @@ struct SynthEngine {
         case PAD:   v.inc = f0;     v.decayRate = 0.75 * dMul; v.res = 0.68; break;
         case LEAD:  v.inc = f0;     v.decayRate = 2.8 * dMul;  v.res = 0.42; break;
         }
+        // Each palette changes oscillator spacing, harmonic color and drum tuning.
+        static const double tuning[] = {1, .94, 1.08, 1.16, .83};
+        static const double detune[] = {1, .998, 1.014, 1.004, .994};
+        static const double drives[] = {0, .3, .65, .08, 1.2};
+        static const double overtones[] = {0, .06, .13, .29, .08};
+        v.colorDrive = drives[pack];
+        v.detune = detune[pack];
+        v.overtone = overtones[pack];
+        if (isDrum(kind)) v.inc *= tuning[pack];
         if (kind < MAXCH) chPulse[kind] = 1.0f;
+        return v;
     }
 
     double renderVoice(Voice& v) {
         if (!v.active) return 0.0;
+        if (v.sample) {
+            auto& pcm=v.sample->pcm;
+            int pos=(int)v.cursor;
+            if(v.cursor<0 || pos>=(int)pcm.size()){v.active=false;return 0;}
+            double t=v.cursor-pos;
+            double value=pcm[pos]*(1-t)+pcm[std::min(pos+1,(int)pcm.size()-1)]*t;
+            double edge=std::min({1.,(v.age*SR+1)/64.,(v.stride>0?pcm.size()-v.cursor:v.cursor+1)/(64*std::abs(v.stride))});
+            v.cursor+=v.stride;v.age+=1./SR;
+            v.svfLow+=(std::min(1.,2.*PI*v.cutoffHz/SR))*(value/32768.-v.svfLow);
+            return v.svfLow*v.amp*edge;
+        }
         const double t = v.age;
         double out = 0.0;
 
         switch (v.kind) {
+        case HIGH_KICK:
         case KICK: {
-            v.inc = 44.0 + 130.0 * std::exp(-t * 36.0);
+            v.inc = (v.kind == HIGH_KICK ? 72.0 : 44.0) + 130.0 * std::exp(-t * 36.0);
             double sub = std::sin(v.phase);
             double click = (t < 0.004) ? (1.0 - t / 0.004) * 0.45 * noise() : 0.0;
             out = std::tanh(sub * 1.65) * 0.95 + click;
@@ -574,7 +649,7 @@ struct SynthEngine {
             out = hp * 0.68 + body;
             break;
         }
-        case HAT: {
+        case OPEN_HAT: case LOW_HAT: case HAT: {
             double n = noise();
             double hp = n - v.hpState;
             v.hpState += hp * 0.14;
@@ -595,6 +670,18 @@ struct SynthEngine {
             out = hp * burst * 0.95;
             break;
         }
+        case PERC:
+            out = std::sin(v.phase + 2.0 * std::exp(-t * 32) * std::sin(v.phase * 1.73));
+            break;
+        case REESE:
+            out = 0.48 * (v.phase / PI - 1) + 0.46 * (v.phase2 / PI - 1);
+            break;
+        case GLASS:
+            out = 0.58 * std::sin(v.phase) + 0.40 * std::exp(-t * 12) * std::sin(v.phase3);
+            break;
+        case EP:
+            out = 0.8 * std::sin(v.phase + 2.8 * std::exp(-t * 9) * std::sin(2 * v.phase));
+            break;
         case BASS: {
             double norm = v.phase / PI2;
             double tri = (norm < 0.5) ? (4.0 * norm - 1.0) : (3.0 - 4.0 * norm);
@@ -627,8 +714,12 @@ struct SynthEngine {
         }
         }
 
+        if (v.overtone > 0) {
+            out += v.overtone * v.env * std::sin(3 * v.phase);
+            out *= (1 + v.colorDrive) / (1 + v.colorDrive * std::fabs(out));
+        }
         double envMod = isDrum(v.kind) ? 1.0 : (0.35 + 0.65 * v.env);
-        double fc = std::clamp(v.cutoffHz * envMod * (v.accent ? 1.25 : 1.0), 70.0, 14500.0);
+        double fc = std::clamp(v.cutoffHz * envMod * (v.accent ? 1.25 : 1.0), 70.0, 9000.0);
         double f = 2.0 * std::sin(PI * fc / (double)SR);
         double q = std::clamp(v.res, 0.35, 1.0);
         double hpF = out - v.svfLow - q * v.svfBand;
@@ -637,15 +728,15 @@ struct SynthEngine {
         double filtered = (v.kind == HAT) ? (out * 0.65 + hpF * 0.35) : v.svfLow;
 
         double inc1 = v.inc;
-        double inc2 = (v.kind == HAT) ? v.inc * 1.37 : v.inc * 1.006;
-        double inc3 = (v.kind == PAD) ? v.inc * 1.4983 : v.inc * 1.73;
+        double inc2 = (v.kind == HAT) ? v.inc * 1.37 : v.inc * (v.kind == REESE ? 1.018 : 1.006);
+        double inc3 = (v.kind == PAD) ? v.inc * 1.4983 : v.inc * (v.kind == GLASS ? 3.81 : 1.73);
 
         v.phase  += PI2 * inc1 / (double)SR; if (v.phase  >= PI2) v.phase  -= PI2 * std::floor(v.phase  / PI2);
-        v.phase2 += PI2 * inc2 / (double)SR; if (v.phase2 >= PI2) v.phase2 -= PI2 * std::floor(v.phase2 / PI2);
+        v.phase2 += PI2 * v.detune * inc2 / (double)SR; if (v.phase2 >= PI2) v.phase2 -= PI2 * std::floor(v.phase2 / PI2);
         v.phase3 += PI2 * inc3 / (double)SR; if (v.phase3 >= PI2) v.phase3 -= PI2 * std::floor(v.phase3 / PI2);
 
         v.age += 1.0 / (double)SR;
-        v.env -= v.decayRate / (double)SR;
+        if(v.gateFrames==0) v.env -= v.decayRate / (double)SR;
         if (v.env <= 0.0) {
             v.active = false;
             return 0.0;
@@ -655,35 +746,66 @@ struct SynthEngine {
         return filtered * gain;
     }
 
-    void triggerStep(const Project& p, int patIdx, int step) {
+    double panPosition[MAXCH]{}, panLeft[MAXCH]{}, panRight[MAXCH]{};
+    bool panReady[MAXCH]{}, muted[MAXCH]{};
+    void refreshMute(const Project& project){
+        for(int c=0;c<MAXCH;++c)muted[c]=!isChannelAudible(project,c);
+    }
+    Voice& playNote(const Project& p,int c,int midi,int velocity,bool accent,int gateFrames=0) {
+        const auto& mix=p.ch[c];
+        Voice& v=spawn(c,midi,.56*(velocity/100.),mix.pan,mix.tone,mix.decay,accent,p.soundPack);
+        v.gateFrames=gateFrames;
+        if(mix.sample) {
+            v.sample=mix.sample;
+            double ratio=mix.fitBeats ? (double)v.sample->pcm.size()*p.tempo/(SR*60.*mix.fitBeats) : (double)v.sample->rate/SR;
+            v.stride=ratio*std::pow(2.,(midi-(isDrum(c)?60:channelRootMidi(c)))/12.);
+            if(mix.reverse){v.cursor=(double)v.sample->pcm.size()-1;v.stride=-v.stride;}
+        }
+        return v;
+    }
+
+    void triggerStep(const Project& p, int patIdx, int step, ULONGLONG midiTime=0) {
         const Pattern& pat = p.pat[patIdx];
         for (int c = 0; c < MAXCH; ++c) {
+            laneGain[c] = 1.0 - .01 * pat.tr[c].attenuation[step];
             if (!isChannelAudible(p, c)) continue;
             if (!(pat.tr[c].steps & (1u << step))) continue;
             int kind = p.ch[c].kind;
             double midi = isDrum(kind) ? 60.0 : (double)(channelRootMidi(kind) + pat.tr[c].off[step]);
             bool acc = (pat.tr[c].accents & (1u << step)) != 0;
-            spawn(kind, midi, 0.56 * p.ch[c].vol, p.ch[c].pan, p.ch[c].tone, p.ch[c].decay, acc);
+            const auto& detail=pat.tr[c].detail[step];
+            auto duration=[&](int steps){int total=0;for(int n=0;n<steps;++n)total+=beat::frames(p.tempo,p.swing,step+n);return total;};
+            playNote(p,c,(int)midi,detail.velocity?detail.velocity:100,acc,duration(detail.gate));
+            if(midiTime)queueMidi(c,(int)midi,detail.velocity?detail.velocity:(acc?120:100),duration(std::max(1,(int)detail.gate)),midiTime);
+            for(auto n:detail.harmony) if(n.velocity){
+                playNote(p,c,channelRootMidi(kind)+n.pitch,n.velocity,false,duration(n.gate));
+                if(midiTime)queueMidi(c,channelRootMidi(kind)+n.pitch,n.velocity,duration(std::max(1,(int)n.gate)),midiTime);
+            }
         }
     }
 
     void renderFrame(const Project& p, double& outL, double& outR, bool updateTelemetry) {
         double dryL = 0.0, dryR = 0.0;
-        double fxSendL = 0.0, fxSendR = 0.0;
+        double fxSendL = 0.0, fxSendR = 0.0, spaceL=0, spaceR=0;
 
         for (int i = 0; i < MAXVOICE; ++i) {
             if (!voices[i].active) continue;
             int k = voices[i].kind;
-            double s = renderVoice(voices[i]);
-            if (s == 0.0) continue;
-            double pan = voices[i].pan * 0.5 + 0.5;
-            double gL = std::cos(pan * PI * 0.5);
-            double gR = std::sin(pan * PI * 0.5);
+            auto& voice=voices[i];
+            double s = beat::drive(renderVoice(voice)*p.ch[k].vol*laneGain[k],p.ch[k].drive);
+            if(voice.gateFrames>0 && --voice.gateFrames==0) voice.release=128;
+            if(voice.release>0){s*=voice.release/128.;if(--voice.release==0)voice.active=false;}
+            if (s == 0.0 || muted[k]) continue;
+            if (!panReady[k] || panPosition[k]!=p.ch[k].pan){
+                panReady[k]=true;panPosition[k]=p.ch[k].pan;
+                double angle=(panPosition[k]+1)*PI*.25;
+                panLeft[k]=std::cos(angle);panRight[k]=std::sin(angle);
+            }
+            double gL=panLeft[k],gR=panRight[k];
             dryL += s * gL;
             dryR += s * gR;
-            double sendAmt = (k == KICK) ? 0.04 : (k == BASS) ? 0.12 : (k == HAT) ? 0.25 : 0.72;
-            fxSendL += s * gL * sendAmt;
-            fxSendR += s * gR * sendAmt;
+            fxSendL += s*gL*p.ch[k].echoSend; fxSendR += s*gR*p.ch[k].echoSend;
+            spaceL += s*gL*p.ch[k].spaceSend; spaceR += s*gR*p.ch[k].spaceSend;
         }
 
         double wetL = dryL, wetR = dryR;
@@ -696,13 +818,17 @@ struct SynthEngine {
         }
         if (p.reverbMix > 0.005f) {
             double rOutL = 0.0, rOutR = 0.0;
-            reverb.process(fxSendL, fxSendR, p.reverbMix, rOutL, rOutR);
-            wetL += (rOutL - fxSendL);
-            wetR += (rOutR - fxSendR);
+            reverb.process(spaceL, spaceR, p.reverbMix, rOutL, rOutR);
+            wetL += (rOutL - spaceL);
+            wetR += (rOutR - spaceR);
         }
 
-        outL = std::tanh(wetL * 1.15) * 0.94 * p.master;
-        outR = std::tanh(wetR * 1.15) * 0.94 * p.master;
+        const double alpha = 0.008 + 0.992 * p.filter * p.filter;
+        filterL += alpha * (wetL - filterL);
+        filterR += alpha * (wetR - filterR);
+        const double drive = 1.15 + 2.4 * p.punch;
+        outL = std::tanh(filterL * drive) * 0.94 * p.master;
+        outR = std::tanh(filterR * drive) * 0.94 * p.master;
 
         if (updateTelemetry) {
             float aL = (float)std::fabs(outL);
@@ -716,10 +842,7 @@ struct SynthEngine {
 };
 
 static int calcStepSamples(int tempo, float swing, int stepIndex) {
-    double base = 60.0 / (double)std::clamp(tempo, 40, 240) / 4.0 * (double)SR;
-    double sw = std::clamp((double)swing, 0.0, 0.60);
-    double factor = ((stepIndex % 2) == 0) ? (1.0 + sw * 0.45) : (1.0 - sw * 0.45);
-    return std::max(256, (int)(base * factor));
+    return beat::frames(tempo,swing,stepIndex);
 }
 
 // ---------------------------------------------------------------------------
@@ -729,37 +852,47 @@ static int calcStepSamples(int tempo, float swing, int stepIndex) {
 static const int NUM_BUFS    = 3;
 static const int BUF_SAMPLES = 1024;
 
+static int g_bufferFrames=512;
+static UINT g_output=WAVE_MAPPER;
 static CRITICAL_SECTION g_cs;
 static SynthEngine      g_liveEngine;
 static HWAVEOUT         g_wave        = NULL;
 static HANDLE           g_audioEvent  = NULL;
 static HANDLE           g_audioThread = NULL;
-static volatile bool    g_audioRun    = false;
+static std::atomic<bool> g_audioRun    = false;
 static WAVEHDR          g_hdr[NUM_BUFS];
 static short            g_pcm[NUM_BUFS][BUF_SAMPLES * 2];
 
 static int              g_smpLeft     = 0;
 static int              g_stepCursor  = 0;
-static int              g_playPat     = 0;
+static int              g_songPosition     = 0;
 static volatile LONG    g_displayStep = -1;
 static volatile LONG    g_displayPat  = 0;
 
+static HWND g_main = NULL;
+namespace fs=std::filesystem;
+#include "plugin_render.inl"
+#include "master_insert.inl"
+
 static void fillAudioBuffer(short* dst, int frames) {
+    auto midiTime=GetTickCount64();
     int pos = 0;
     while (pos < frames) {
         int chunk = std::min(256, frames - pos);
         EnterCriticalSection(&g_cs);
+        g_liveEngine.refreshMute(g_proj);
         for (int i = 0; i < chunk; ++i) {
             if (g_playing) {
                 if (--g_smpLeft <= 0) {
-                    int patIdx = g_proj.songMode ? g_playPat : g_proj.curPat;
-                    g_liveEngine.triggerStep(g_proj, patIdx, g_stepCursor);
+                    int patIdx = g_proj.songMode ? g_proj.arrangement.pattern(g_songPosition) : g_proj.curPat;
+                    g_stepCursor %= (g_proj.beats*4) * g_proj.pat[patIdx].bars;
+                    g_liveEngine.triggerStep(g_proj, patIdx, g_stepCursor,midiTime+((pos+i)*1000ULL/SR));
                     InterlockedExchange(&g_displayStep, g_stepCursor);
                     InterlockedExchange(&g_displayPat, patIdx);
                     g_smpLeft = calcStepSamples(g_proj.tempo, g_proj.swing, g_stepCursor);
-                    g_stepCursor = (g_stepCursor + 1) % STEPS;
+                    g_stepCursor = (g_stepCursor + 1) % ((g_proj.beats*4) * g_proj.pat[patIdx].bars);
                     if (g_stepCursor == 0 && g_proj.songMode) {
-                        g_playPat = (g_playPat + 1) % MAXPAT;
+                        g_songPosition = (g_songPosition + 1) % g_proj.arrangement.size;
                     }
                 }
             }
@@ -767,6 +900,12 @@ static void fillAudioBuffer(short* dst, int frames) {
             g_liveEngine.renderFrame(g_proj, l, r, true);
             dst[(pos + i) * 2]     = (short)(std::clamp(l, -1.0, 1.0) * 32000.0);
             dst[(pos + i) * 2 + 1] = (short)(std::clamp(r, -1.0, 1.0) * 32000.0);
+        }
+        if(masterInsert && !masterBypassed && !masterFailed){
+            if(!masterInsert->process(dst+pos*2,chunk,g_proj.tempo,g_playing)){
+                masterFailed=true;
+                if(g_main)PostMessageW(g_main,masterError,0,0);
+            }
         }
         for (int c = 0; c < MAXCH; ++c) g_liveEngine.chPulse[c] *= 0.90f;
         LeaveCriticalSection(&g_cs);
@@ -781,7 +920,7 @@ static DWORD WINAPI audioThreadProc(LPVOID) {
         if (!g_audioRun) break;
         for (int b = 0; b < NUM_BUFS; ++b) {
             if (g_hdr[b].dwFlags & WHDR_DONE) {
-                fillAudioBuffer(g_pcm[b], BUF_SAMPLES);
+                fillAudioBuffer(g_pcm[b], g_bufferFrames);
                 waveOutWrite(g_wave, &g_hdr[b], sizeof(WAVEHDR));
             }
         }
@@ -789,7 +928,10 @@ static DWORD WINAPI audioThreadProc(LPVOID) {
     return 0;
 }
 
+#include "wasapi.inl"
+static void shutdownAudioEngine();
 static bool initAudioEngine() {
+    if(g_useWasapi)return startWasapi();
     WAVEFORMATEX wf = {};
     wf.wFormatTag      = WAVE_FORMAT_PCM;
     wf.nChannels       = 2;
@@ -801,7 +943,7 @@ static bool initAudioEngine() {
     g_audioEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (!g_audioEvent) return false;
 
-    if (waveOutOpen(&g_wave, WAVE_MAPPER, &wf, (DWORD_PTR)g_audioEvent, 0, CALLBACK_EVENT) != MMSYSERR_NOERROR) {
+    if (waveOutOpen(&g_wave, g_output, &wf, (DWORD_PTR)g_audioEvent, 0, CALLBACK_EVENT) != MMSYSERR_NOERROR) {
         CloseHandle(g_audioEvent);
         g_audioEvent = NULL;
         return false;
@@ -811,22 +953,24 @@ static bool initAudioEngine() {
         memset(&g_hdr[b], 0, sizeof(WAVEHDR));
         memset(g_pcm[b], 0, sizeof(g_pcm[b]));
         g_hdr[b].lpData         = (LPSTR)g_pcm[b];
-        g_hdr[b].dwBufferLength = BUF_SAMPLES * 4;
-        waveOutPrepareHeader(g_wave, &g_hdr[b], sizeof(WAVEHDR));
-        waveOutWrite(g_wave, &g_hdr[b], sizeof(WAVEHDR));
+        g_hdr[b].dwBufferLength = g_bufferFrames * 4;
+        if(waveOutPrepareHeader(g_wave,&g_hdr[b],sizeof(WAVEHDR))!=MMSYSERR_NOERROR ||
+            waveOutWrite(g_wave,&g_hdr[b],sizeof(WAVEHDR))!=MMSYSERR_NOERROR){shutdownAudioEngine();return false;}
     }
 
     g_audioRun = true;
     g_audioThread = CreateThread(NULL, 0, audioThreadProc, NULL, 0, NULL);
-    return g_audioThread != NULL;
+    if(!g_audioThread){shutdownAudioEngine();return false;}
+    return true;
 }
 
 static void shutdownAudioEngine() {
+    stopWasapi();
     if (!g_wave) return;
     g_audioRun = false;
     if (g_audioEvent) SetEvent(g_audioEvent);
     if (g_audioThread) {
-        WaitForSingleObject(g_audioThread, 2000);
+        WaitForSingleObject(g_audioThread, INFINITE);
         CloseHandle(g_audioThread);
         g_audioThread = NULL;
     }
@@ -842,28 +986,40 @@ static void togglePlay() {
     if (!g_playing) {
         g_smpLeft    = 1;
         g_stepCursor = 0;
-        g_playPat    = g_proj.songMode ? 0 : g_proj.curPat;
+        g_songPosition    = 0;
         g_playing    = true;
     } else {
         g_playing = false;
+        midiPanic=true;
         g_liveEngine.clearVoices();
         InterlockedExchange(&g_displayStep, -1);
     }
     LeaveCriticalSection(&g_cs);
 }
 
+static std::vector<Project> g_redo;
 static void pushUndo() {
+    g_redo.clear();
     if (g_undoStack.size() >= MAXUNDO) g_undoStack.erase(g_undoStack.begin());
     g_undoStack.push_back(g_proj);
 }
 
+static void resetPickup();
 static void performUndo() {
     if (g_undoStack.empty()) { setToast(L"Nothing to undo"); return; }
     EnterCriticalSection(&g_cs);
+    g_redo.push_back(g_proj);
     g_proj = g_undoStack.back();
     g_undoStack.pop_back();
     LeaveCriticalSection(&g_cs);
-    setToast(L"Undid last edit");
+    resetPickup();setToast(L"Undid last edit");
+}
+
+static void performRedo() {
+    if(g_redo.empty()){setToast(L"Nothing to redo");return;}
+    EnterCriticalSection(&g_cs);
+    g_undoStack.push_back(g_proj);g_proj=g_redo.back();g_redo.pop_back();
+    LeaveCriticalSection(&g_cs);resetPickup();setToast(L"Redid edit");
 }
 
 static void previewChannelStep(int ch, int step) {
@@ -871,7 +1027,7 @@ static void previewChannelStep(int ch, int step) {
     int kind = g_proj.ch[ch].kind;
     double midi = isDrum(kind) ? 60.0 : (double)(channelRootMidi(kind) + g_proj.pat[g_proj.curPat].tr[ch].off[step]);
     bool acc = (g_proj.pat[g_proj.curPat].tr[ch].accents & (1u << step)) != 0;
-    g_liveEngine.spawn(kind, midi, 0.56 * g_proj.ch[ch].vol, g_proj.ch[ch].pan, g_proj.ch[ch].tone, g_proj.ch[ch].decay, acc);
+    g_liveEngine.playNote(g_proj,ch,(int)midi,100,acc);
     LeaveCriticalSection(&g_cs);
 }
 
@@ -879,8 +1035,7 @@ static void previewMidiNote(int ch, int midi, bool accent = false) {
     EnterCriticalSection(&g_cs);
     int useCh = isDrum(ch) ? KEYS : ch;
     int kind = g_proj.ch[useCh].kind;
-    g_liveEngine.spawn(kind, (double)midi, 0.54 * g_proj.ch[useCh].vol,
-                       g_proj.ch[useCh].pan, g_proj.ch[useCh].tone, g_proj.ch[useCh].decay, accent);
+    g_liveEngine.playNote(g_proj,useCh,midi,100,accent);
     LeaveCriticalSection(&g_cs);
 }
 
@@ -888,22 +1043,22 @@ static void generateSmartGroove(int ch) {
     pushUndo();
     EnterCriticalSection(&g_cs);
     PatternTrack& tr = g_proj.pat[g_proj.curPat].tr[ch];
-    tr.steps = 0; tr.accents = 0;
+    tr = {};
     memset(tr.off, 0, sizeof(tr.off));
     unsigned seed = GetTickCount() ^ (unsigned)(ch * 2654435761u);
     auto rnd = [&]() -> unsigned { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; };
 
-    if (ch == KICK) {
+    if (ch == KICK || ch == HIGH_KICK) {
         tr.steps |= 1u; tr.accents |= 1u;
         for (int s = 2; s < 16; ++s) {
             int prob = (s == 8 || s == 10) ? 55 : (s % 2 == 0) ? 28 : 14;
             if ((int)(rnd() % 100) < prob) tr.steps |= (1u << s);
         }
-    } else if (ch == SNARE || ch == CLAP) {
+    } else if (ch == SNARE || ch == CLAP || ch == PERC) {
         tr.steps |= (1u << 4) | (1u << 12);
         tr.accents |= (1u << 4) | (1u << 12);
         if (rnd() % 3 == 0) tr.steps |= (1u << 15);
-    } else if (ch == HAT) {
+    } else if (isDrum(ch)) {
         for (int s = 0; s < 16; ++s) {
             int prob = (s % 2 == 0) ? 85 : 32;
             if ((int)(rnd() % 100) < prob) {
@@ -931,7 +1086,7 @@ static void generateSmartGroove(int ch) {
     }
     LeaveCriticalSection(&g_cs);
     wchar_t buf[64];
-    swprintf(buf, 64, L"Generated groove for %s", kKindName[ch]);
+    swprintf(buf, 64, L"Generated groove for %ls", kKindName[ch]);
     setToast(buf);
 }
 
@@ -947,14 +1102,14 @@ static const int MIN_H   = 640;
 static const int TOP_H   = 68;
 static const int RAIL_W  = 198;
 static const int FOOT_H  = 26;
-static const int ROW_H   = 36;
+static const int ROW_H   = 32;
 static const int LABEL_W = 78;
-static const int CELL_H  = 28;
+static const int CELL_H  = 26;
 
 static const int POP_W   = 296;
 static const int POP_H   = 164;
 
-static HWND  g_main      = NULL;
+
 static HFONT g_font      = NULL;
 static HFONT g_fontBold  = NULL;
 static HFONT g_fontBig   = NULL;
@@ -963,18 +1118,18 @@ static HFONT g_fontTiny  = NULL;
 static RECT  g_client    = { 0, 0, WIN_W, WIN_H };
 
 // Colors (Refined Ribbon Dark Plum Palette)
-static const COLORREF C_BG       = RGB(20, 17, 26);
-static const COLORREF C_TOP      = RGB(29, 25, 38);
-static const COLORREF C_PANEL    = RGB(26, 22, 34);
-static const COLORREF C_CARD     = RGB(31, 27, 41);
-static const COLORREF C_CARD_HI  = RGB(42, 36, 56);
-static const COLORREF C_CELL     = RGB(36, 31, 47);
-static const COLORREF C_BEAT     = RGB(46, 40, 60);
-static const COLORREF C_LINE     = RGB(58, 51, 74);
-static const COLORREF C_CREAM    = RGB(244, 236, 226);
-static const COLORREF C_MUTED    = RGB(158, 150, 176);
-static const COLORREF C_ROSE     = RGB(255, 122, 154);
-static const COLORREF C_MINT     = RGB(118, 218, 198);
+static const COLORREF C_BG       = RGB(22, 25, 28);
+static const COLORREF C_TOP      = RGB(29, 33, 36);
+static const COLORREF C_PANEL    = RGB(26, 30, 33);
+static const COLORREF C_CARD     = RGB(32, 37, 40);
+static const COLORREF C_CARD_HI  = RGB(48, 56, 59);
+static const COLORREF C_CELL     = RGB(43, 49, 52);
+static const COLORREF C_BEAT     = RGB(53, 60, 62);
+static const COLORREF C_LINE     = RGB(60, 68, 70);
+static const COLORREF C_CREAM    = RGB(239, 241, 235);
+static const COLORREF C_MUTED    = RGB(179, 186, 183);
+static const COLORREF C_ROSE     = RGB(137, 222, 187);
+static const COLORREF C_MINT     = RGB(148, 225, 196);
 static const COLORREF C_AMBER    = RGB(246, 194, 118);
 
 enum Hot {
@@ -982,7 +1137,7 @@ enum Hot {
     HOT_PRESET, HOT_OPEN, HOT_SAVE, HOT_EXPORT, HOT_MASTER,
     HOT_CHANNEL, HOT_RAIL_MUTE, HOT_RAIL_SOLO, HOT_STEP,
     HOT_VOL, HOT_PAN, HOT_TONE, HOT_DECAY, HOT_MUTE, HOT_SOLO,
-    HOT_CLEAR_CH, HOT_GROOVE_CH,
+    HOT_CLEAR_CH, HOT_GROOVE_CH, HOT_EDITOR, HOT_BANK,
     HOT_REVERB, HOT_DELAY, HOT_ROOT_KEY, HOT_SCALE, HOT_NOTE_POOL,
     HOT_COPY, HOT_PASTE, HOT_UNDO
 };
@@ -1034,7 +1189,7 @@ static int      g_lastWheelStep = -1;
 static RECT playRect()   { return { 202, 16, 238, 52 }; }
 static RECT tempoRect()  { return { 248, 10, 320, 58 }; }
 static RECT swingRect()  { return { 326, 10, 394, 58 }; }
-static RECT patRect(int i) { int x = 404 + i * 28; return { x, 18, x + 25, 50 }; }
+static RECT patRect(int i) { int x = 404 + (i % 4) * 28, y = 8 + (i / 4) * 25; return { x, y, x + 25, y + 23 }; }
 static RECT songRect()   { return { 520, 18, 574, 50 }; }
 
 static RECT masterRect() { return { g_client.right - 134, 28, g_client.right - 34, 44 }; }
@@ -1044,34 +1199,38 @@ static RECT saveRect()   { return { g_client.right - 252, 18, g_client.right - 2
 static RECT openRect()   { return { g_client.right - 304, 18, g_client.right - 256, 50 }; }
 static RECT presetRect() { return { g_client.right - 394, 18, g_client.right - 310, 50 }; }
 
-static int gridTop()  { return TOP_H + 30; }
-static int gridLeft() { return RAIL_W + 12 + LABEL_W; }
+static RECT editorRect(int i) { int x=g_client.right-300+i*96;return {x,TOP_H+8,x+90,TOP_H+36}; }
+static RECT bankRect(){return {12,TOP_H+12,RAIL_W-10,TOP_H+42};}
+static int gridTop()  { return TOP_H + 66; }
+static int gridLeft() { return RAIL_W + 18; }
 static int cellW() {
     int avail = g_client.right - gridLeft() - 14;
-    int w = avail / STEPS;
+    int w = avail / ((g_proj.beats*4) * g_proj.pat[g_proj.curPat].bars);
     return w < 16 ? 16 : w;
 }
 
+static int firstTrack() { return g_sel < 8 ? 0 : 8; }
+static int lastTrack() { return std::min(firstTrack() + 8, MAXCH); }
 static RECT cellRect(int ch, int step) {
     int x = gridLeft() + step * cellW();
-    int y = gridTop() + ch * ROW_H;
+    int y = gridTop() + (ch - firstTrack()) * ROW_H;
     return { x, y, x + cellW() - 4, y + CELL_H };
 }
 
 static RECT chanRowRect(int ch) {
-    int y = TOP_H + 34 + ch * 46;
-    return { 8, y, RAIL_W - 8, y + 40 };
+    int y = gridTop() + (ch - firstTrack()) * ROW_H;
+    return { 8, y, RAIL_W - 8, y + CELL_H };
 }
 static RECT railMuteRect(int ch) {
     RECT r = chanRowRect(ch);
-    return { r.right - 48, r.top + 10, r.right - 28, r.top + 30 };
+    return { r.right - 48, r.top + 3, r.right - 28, r.top + 23 };
 }
 static RECT railSoloRect(int ch) {
     RECT r = chanRowRect(ch);
-    return { r.right - 25, r.top + 10, r.right - 5, r.top + 30 };
+    return { r.right - 25, r.top + 3, r.right - 5, r.top + 23 };
 }
 
-static int inspTop() { return gridTop() + MAXCH * ROW_H + 14; }
+static int inspTop() { return gridTop() + 8 * ROW_H + 14; }
 static int inspBottom() { return g_client.bottom - FOOT_H - 12; }
 
 static RECT cardTrackRect() {
@@ -1229,7 +1388,7 @@ static void assignStepPitchClass(int pc, bool closeAfter) {
 
     wchar_t nbuf[16], msg[64];
     midiNoteName(channelRootMidi(g_pop.ch) + off, nbuf, 16);
-    swprintf(msg, 64, L"%s step %d -> %s", kKindName[g_pop.ch], g_pop.step + 1, nbuf);
+    swprintf(msg, 64, L"%ls step %d -> %ls", kKindName[g_pop.ch], g_pop.step + 1, nbuf);
     setToast(msg, 1600);
     if (closeAfter) closePopover();
 }
@@ -1353,13 +1512,13 @@ static void paintPopover(HDC dc, const Project& p) {
 
         wchar_t nbuf[16];
         midiNoteName(curMidi, nbuf, 16);
-        swprintf(buf, 64, L"%s S%d  %s", kKindName[g_pop.ch], g_pop.step + 1, isOn ? nbuf : L"--");
+        swprintf(buf, 64, L"%ls S%d  %ls", kKindName[g_pop.ch], g_pop.step + 1, isOn ? nbuf : L"--");
         RECT titleR = { pr.left + 10, pr.top + 6, pr.right - 154, pr.top + 30 };
         drawText(dc, titleR, buf, accent, g_fontBold);
 
         // Oct - / Oct N / Oct +
         RECT dnR = popOctDnRect();
-        roundRectFill(dc, dnR, 5, (g_pop.hot == PHOT_OCT_DN) ? C_CARD_HI : RGB(44, 38, 58), C_LINE);
+        roundRectFill(dc, dnR, 5, (g_pop.hot == PHOT_OCT_DN) ? C_CARD_HI : RGB(49, 59, 58), C_LINE);
         drawText(dc, dnR, L"-", C_CREAM, g_fontBold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
         RECT ovR = popOctValRect();
@@ -1367,12 +1526,12 @@ static void paintPopover(HDC dc, const Project& p) {
         drawText(dc, ovR, buf, C_MUTED, g_fontTiny, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
         RECT upR = popOctUpRect();
-        roundRectFill(dc, upR, 5, (g_pop.hot == PHOT_OCT_UP) ? C_CARD_HI : RGB(44, 38, 58), C_LINE);
+        roundRectFill(dc, upR, 5, (g_pop.hot == PHOT_OCT_UP) ? C_CARD_HI : RGB(49, 59, 58), C_LINE);
         drawText(dc, upR, L"+", C_CREAM, g_fontBold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
         // Accent toggle
         RECT acR = popAccRect();
-        COLORREF acBg = isAcc ? C_AMBER : ((g_pop.hot == PHOT_ACC) ? C_CARD_HI : RGB(44, 38, 58));
+        COLORREF acBg = isAcc ? C_AMBER : ((g_pop.hot == PHOT_ACC) ? C_CARD_HI : RGB(49, 59, 58));
         roundRectFill(dc, acR, 5, acBg, isAcc ? C_CREAM : C_LINE);
         drawText(dc, acR, L"Acc", isAcc ? RGB(28, 20, 12) : C_MUTED, g_fontTiny, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
@@ -1437,7 +1596,7 @@ static void paintPopover(HDC dc, const Project& p) {
         for (int i = 0; i < 4; ++i) {
             RECT r = popPoolPresetRect(i);
             bool active = (p.scale == pSc[i]);
-            COLORREF bg = active ? RGB(66, 54, 42) : ((g_pop.hot == pH[i]) ? C_CARD_HI : RGB(44, 38, 58));
+            COLORREF bg = active ? RGB(66, 54, 42) : ((g_pop.hot == pH[i]) ? C_CARD_HI : RGB(49, 59, 58));
             roundRectFill(dc, r, 5, bg, active ? C_AMBER : C_LINE);
             drawText(dc, r, pLbl[i], active ? C_AMBER : C_MUTED, g_fontTiny, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
@@ -1518,13 +1677,11 @@ static void paintUI(HDC dc) {
     RECT topLine = { 0, TOP_H - 1, g_client.right, TOP_H };
     fill(dc, topLine, C_LINE);
 
-    RECT bR = { 16, 10, 190, 38 };
-    drawText(dc, bR, L"Ribbon 2.1", C_CREAM, g_fontBig);
-    RECT sR = { 18, 38, 190, 56 };
-    drawText(dc, sR, L"win11 studio sketchpad", C_MUTED, g_fontTiny);
-
+    RECT bR = { 38, 10, 201, 55 };
+    for(int i=0;i<3;++i)fill(dc,{16+i*8,24-i*3,20+i*8,44-i*3},C_MINT);
+    drawText(dc, bR, L"Ribbon Studio", C_CREAM, g_fontBig);
     RECT pr = playRect();
-    COLORREF playBg = g_playing ? RGB(255, 148, 174) : (g_hot == HOT_PLAY ? RGB(255, 138, 166) : C_ROSE);
+    COLORREF playBg = g_playing ? C_MINT : (g_hot == HOT_PLAY ? C_MINT : C_ROSE);
     roundRectFill(dc, pr, 36, playBg, C_ROSE);
     {
         HBRUSH b = CreateSolidBrush(RGB(28, 15, 22));
@@ -1562,13 +1719,13 @@ static void paintUI(HDC dc) {
     swprintf(buf, 64, L"%d%%", (int)(p.swing * 100.0f + 0.5f));
     drawText(dc, swv, buf, C_MINT, g_fontBold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    const wchar_t* patLbl[4] = { L"A", L"B", L"C", L"D" };
+    const wchar_t* patLbl[MAXPAT] = { L"A", L"B", L"C", L"D", L"E", L"F", L"G", L"H" };
     for (int i = 0; i < MAXPAT; ++i) {
         RECT r = patRect(i);
         bool isCur = (i == editPat);
         bool isPlayingPat = (g_playing && p.songMode && i == shownPat);
         bool hov = (g_hot == HOT_PAT && g_hotIdx == i);
-        COLORREF bg = isCur ? RGB(66, 48, 86) : (hov ? C_CARD_HI : C_CARD);
+        COLORREF bg = isCur ? RGB(49, 73, 64) : (hov ? C_CARD_HI : C_CARD);
         COLORREF bd = isPlayingPat ? C_MINT : (isCur ? C_ROSE : C_LINE);
         roundRectFill(dc, r, 6, bg, bd, isPlayingPat ? 2 : 1);
         drawText(dc, r, patLbl[i], isCur ? C_CREAM : C_MUTED, g_fontBold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -1578,17 +1735,17 @@ static void paintUI(HDC dc) {
     roundRectFill(dc, sgr, 6, p.songMode ? RGB(44, 72, 70) : (g_hot == HOT_SONG ? C_CARD_HI : C_CARD), p.songMode ? C_MINT : C_LINE);
     drawText(dc, sgr, L"SONG", p.songMode ? C_MINT : C_MUTED, g_fontSmall, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    roundRectFill(dc, presetRect(), 7, (g_hot == HOT_PRESET) ? C_CARD_HI : RGB(39, 34, 52), C_LINE);
+    roundRectFill(dc, presetRect(), 7, (g_hot == HOT_PRESET) ? C_CARD_HI : C_CARD, C_LINE);
     drawText(dc, presetRect(), kPresetNames[g_presetIdx], C_AMBER, g_fontTiny, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    roundRectFill(dc, openRect(), 7, (g_hot == HOT_OPEN) ? C_CARD_HI : RGB(37, 32, 48), C_LINE);
+    roundRectFill(dc, openRect(), 7, (g_hot == HOT_OPEN) ? C_CARD_HI : C_CARD, C_LINE);
     drawText(dc, openRect(), L"Open", C_CREAM, g_fontSmall, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    roundRectFill(dc, saveRect(), 7, (g_hot == HOT_SAVE) ? C_CARD_HI : RGB(37, 32, 48), C_LINE);
+    roundRectFill(dc, saveRect(), 7, (g_hot == HOT_SAVE) ? C_CARD_HI : C_CARD, C_LINE);
     drawText(dc, saveRect(), L"Save", C_CREAM, g_fontSmall, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    roundRectFill(dc, expRect(), 7, (g_hot == HOT_EXPORT) ? RGB(82, 42, 60) : RGB(64, 34, 48), C_ROSE);
-    drawText(dc, expRect(), L"WAV", RGB(255, 224, 232), g_fontBold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    roundRectFill(dc, expRect(), 7, (g_hot == HOT_EXPORT) ? C_CARD_HI : C_CARD, C_ROSE);
+    drawText(dc, expRect(), L"WAV", C_CREAM, g_fontBold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     RECT ml = { masterRect().left, 10, masterRect().right, 24 };
     swprintf(buf, 64, L"MASTER  %d%%", (int)(p.master * 100.0f + 0.5f));
@@ -1615,15 +1772,25 @@ static void paintUI(HDC dc) {
     RECT railLine = { RAIL_W - 1, TOP_H, RAIL_W, g_client.bottom - FOOT_H };
     fill(dc, railLine, C_LINE);
 
-    RECT rh = { 12, TOP_H + 8, RAIL_W - 12, TOP_H + 26 };
-    drawText(dc, rh, L"TRACKS (1-8)", C_MUTED, g_fontTiny);
-
-    for (int c = 0; c < MAXCH; ++c) {
+    RECT rh=bankRect();
+    roundRectFill(dc,rh,5,g_hot==HOT_BANK?C_CARD_HI:C_CARD,C_LINE);
+    drawText(dc,{rh.left+10,rh.top,rh.right-6,rh.bottom},firstTrack()?L"Tracks 9-15     >":L"Tracks 1-8       >",C_CREAM,g_fontSmall);
+    swprintf(buf,128,L"Pattern %lc",wchar_t('A'+editPat));
+    drawText(dc,{gridLeft(),TOP_H+4,gridLeft()+150,TOP_H+42},buf,C_CREAM,g_fontBig);
+    swprintf(buf,128,L"%d %ls   /   %d steps",p.pat[editPat].bars,p.pat[editPat].bars==1?L"bar":L"bars",p.beats*4*p.pat[editPat].bars);
+    drawText(dc,{gridLeft()+134,TOP_H+8,editorRect(0).left-6,TOP_H+40},buf,C_MUTED,g_fontSmall);
+    const wchar_t* editors[]={L"Piano roll",L"Arrange",L"Mixer"};
+    for(int i=0;i<3;++i){
+        auto r=editorRect(i);
+        roundRectFill(dc,r,5,(g_hot==HOT_EDITOR && g_hotIdx==i)?C_CARD_HI:C_CARD,C_LINE);
+        drawText(dc,r,editors[i],C_CREAM,g_fontSmall,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+    }
+    for (int c = firstTrack(); c < lastTrack(); ++c) {
         RECT r = chanRowRect(c);
         bool sel = (c == g_sel);
         bool aud = isChannelAudible(p, c);
         bool hov = (g_hot == HOT_CHANNEL && g_hotIdx == c);
-        roundRectFill(dc, r, 8, sel ? RGB(44, 38, 58) : (hov ? RGB(36, 31, 48) : C_CARD), sel ? kKindColor[c] : C_LINE);
+        roundRectFill(dc, r, 8, sel ? RGB(49, 59, 58) : (hov ? RGB(36, 31, 48) : C_CARD), sel ? kKindColor[c] : C_LINE);
 
         RECT sw = { r.left + 6, r.top + 8, r.left + 10, r.bottom - 8 };
         fill(dc, sw, aud ? kKindColor[c] : RGB(75, 68, 88));
@@ -1634,17 +1801,14 @@ static void paintUI(HDC dc) {
 
         RECT nm = { r.left + 18, r.top + 4, r.right - 52, r.top + 22 };
         drawText(dc, nm, kKindName[c], aud ? C_CREAM : C_MUTED, g_fontBold);
-        RECT sub = { r.left + 18, r.top + 21, r.right - 52, r.bottom - 3 };
-        drawText(dc, sub, isDrum(c) ? L"drum" : L"synth", C_MUTED, g_fontTiny);
-
         RECT rm = railMuteRect(c);
         bool muted = !p.ch[c].on;
-        roundRectFill(dc, rm, 5, muted ? C_ROSE : RGB(33, 28, 44), C_LINE);
+        roundRectFill(dc, rm, 5, muted ? C_ROSE : C_PANEL, C_LINE);
         drawText(dc, rm, L"M", muted ? RGB(28, 14, 20) : C_MUTED, g_fontTiny, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
         RECT rs = railSoloRect(c);
         bool solo = p.ch[c].solo;
-        roundRectFill(dc, rs, 5, solo ? C_AMBER : RGB(33, 28, 44), C_LINE);
+        roundRectFill(dc, rs, 5, solo ? C_AMBER : C_PANEL, C_LINE);
         drawText(dc, rs, L"S", solo ? RGB(28, 20, 10) : C_MUTED, g_fontTiny, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
@@ -1653,30 +1817,27 @@ static void paintUI(HDC dc) {
     int gleft = gridLeft();
     int cw = cellW();
 
-    for (int s = 0; s < STEPS; ++s) {
+    for (int s = 0; s < (g_proj.beats*4) * g_proj.pat[g_proj.curPat].bars; ++s) {
         int x = gleft + s * cw;
-        RECT hr = { x, TOP_H + 6, x + cw - 4, TOP_H + 24 };
+        RECT hr = { x, TOP_H + 42, x + cw - 4, TOP_H + 62 };
         bool isCurPlay = (g_playing && s == shownStep);
         if (isCurPlay) {
-            RECT glow = { x, TOP_H + 22, x + cw - 4, TOP_H + 26 };
+            RECT glow = { x, TOP_H + 60, x + cw - 4, TOP_H + 63 };
             fill(dc, glow, C_CREAM);
         }
         if ((s % 4) == 0) {
             swprintf(buf, 16, L"%d", (s / 4) + 1);
             drawText(dc, hr, buf, isCurPlay ? C_CREAM : C_MUTED, g_fontBold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         } else {
-            drawText(dc, hr, L".", isCurPlay ? C_ROSE : RGB(90, 82, 106), g_fontSmall, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            drawText(dc, hr, L"", isCurPlay ? C_ROSE : RGB(90, 82, 106), g_fontSmall, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
     }
 
     const Pattern& curP = p.pat[editPat];
-    for (int c = 0; c < MAXCH; ++c) {
-        int y = gtop + c * ROW_H;
+    for (int c = firstTrack(); c < lastTrack(); ++c) {
+        int y = gtop + (c - firstTrack()) * ROW_H;
         bool aud = isChannelAudible(p, c);
-        RECT lr = { RAIL_W + 12, y, RAIL_W + 12 + LABEL_W - 6, y + CELL_H };
-        drawText(dc, lr, kKindName[c], (c == g_sel) ? C_CREAM : C_MUTED, (c == g_sel) ? g_fontBold : g_fontSmall);
-
-        for (int s = 0; s < STEPS; ++s) {
+        for (int s = 0; s < (g_proj.beats*4) * g_proj.pat[g_proj.curPat].bars; ++s) {
             RECT r = cellRect(c, s);
             bool on      = (curP.tr[c].steps & (1u << s)) != 0;
             bool acc     = (curP.tr[c].accents & (1u << s)) != 0;
@@ -1685,13 +1846,13 @@ static void paintUI(HDC dc) {
             bool hov     = (!g_pop.open && g_hot == HOT_STEP && g_hotIdx == c && g_hotStep == s);
             bool popTgt  = (g_pop.open && g_pop.mode == POP_STEP_NOTE && g_pop.ch == c && g_pop.step == s);
 
-            COLORREF bg = on ? kKindColor[c] : (beat ? C_BEAT : C_CELL);
+            COLORREF bg = on ? kKindColor[c] : ((s/4)%2 ? C_CELL : C_BEAT);
             if (!aud) bg = on ? RGB(74, 68, 86) : RGB(28, 25, 36);
             else if (on && !acc) bg = mixColor(bg, RGB(24, 20, 32), 0.14f);
             else if (!on && hov) bg = mixColor(bg, kKindColor[c], 0.16f);
 
-            COLORREF bd = playCol ? C_CREAM : (popTgt ? C_CREAM : (acc && on ? C_CREAM : (hov ? mixColor(C_LINE, kKindColor[c], 0.55f) : (beat ? RGB(74, 66, 92) : C_LINE))));
-            roundRectFill(dc, r, 6, bg, bd, (playCol || popTgt || (acc && on)) ? 2 : 1);
+            COLORREF bd = playCol ? C_CREAM : (popTgt ? C_CREAM : (acc && on ? C_CREAM : (hov ? mixColor(C_LINE, kKindColor[c], 0.55f) : (beat ? C_BEAT : C_LINE))));
+            roundRectFill(dc, r, 4, bg, (playCol||popTgt||hov||acc)?bd:bg, (playCol || popTgt || (acc && on)) ? 2 : 1);
 
             if (on && !isDrum(c)) {
                 // Subtle accent top highlight
@@ -1724,22 +1885,22 @@ static void paintUI(HDC dc) {
     const ChannelMix& selCh = p.ch[g_sel];
 
     RECT c1t = { c1.left + 14, c1.top + 10, c1.right - 194, c1.top + 36 };
-    swprintf(buf, 64, L"%s  (%s)", kKindName[g_sel], isDrum(g_sel) ? L"drum" : L"synth");
+    swprintf(buf, 64, L"%ls", kKindName[g_sel]);
     drawText(dc, c1t, buf, kKindColor[g_sel], g_fontBold);
 
-    roundRectFill(dc, inspClearRect(), 6, (g_hot == HOT_CLEAR_CH) ? C_CARD_HI : RGB(40, 34, 52), C_LINE);
+    roundRectFill(dc, inspClearRect(), 6, (g_hot == HOT_CLEAR_CH) ? C_CARD_HI : C_CARD, C_LINE);
     drawText(dc, inspClearRect(), L"Clear", C_MUTED, g_fontTiny, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    roundRectFill(dc, inspGrooveRect(), 6, (g_hot == HOT_GROOVE_CH) ? RGB(50, 46, 72) : RGB(42, 38, 60), C_MINT);
+    roundRectFill(dc, inspGrooveRect(), 6, (g_hot == HOT_GROOVE_CH) ? RGB(50, 46, 72) : C_CARD, C_MINT);
     drawText(dc, inspGrooveRect(), L"Groove", C_MINT, g_fontTiny, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    roundRectFill(dc, inspMuteRect(), 6, !selCh.on ? C_ROSE : RGB(40, 34, 52), C_LINE);
+    roundRectFill(dc, inspMuteRect(), 6, !selCh.on ? C_ROSE : C_CARD, C_LINE);
     drawText(dc, inspMuteRect(), L"M", !selCh.on ? RGB(28, 14, 20) : C_CREAM, g_fontTiny, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    roundRectFill(dc, inspSoloRect(), 6, selCh.solo ? C_AMBER : RGB(40, 34, 52), C_LINE);
+    roundRectFill(dc, inspSoloRect(), 6, selCh.solo ? C_AMBER : C_CARD, C_LINE);
     drawText(dc, inspSoloRect(), L"S", selCh.solo ? RGB(28, 20, 10) : C_CREAM, g_fontTiny, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    const wchar_t* sLbl[4] = { L"Volume", L"Pan", L"Tone", L"Decay" };
+    const wchar_t* sLbl[4] = { L"Volume", L"Pan", L"Filter", L"Decay" };
     float sVal[4] = { selCh.vol, (selCh.pan + 1.0f) * 0.5f, selCh.tone, selCh.decay };
     COLORREF sCol[4] = { kKindColor[g_sel], C_MINT, C_AMBER, RGB(198, 158, 255) };
     for (int i = 0; i < 4; ++i) {
@@ -1763,9 +1924,9 @@ static void paintUI(HDC dc) {
     RECT c2 = cardFxRect();
     roundRectFill(dc, c2, 10, C_CARD, C_LINE);
     RECT c2t = { c2.left + 14, c2.top + 10, c2.right - 14, c2.top + 36 };
-    drawText(dc, c2t, L"Master FX & Notes", C_CREAM, g_fontBold);
+    drawText(dc, c2t, L"Effects and scale", C_CREAM, g_fontBold);
 
-    const wchar_t* fxLbl[2] = { L"Reverb", L"Delay" };
+    const wchar_t* fxLbl[2] = { L"Space", L"Echo" };
     float fxVal[2] = { p.reverbMix, p.delayMix };
     COLORREF fxCol[2] = { RGB(178, 146, 255), C_MINT };
     for (int i = 0; i < 2; ++i) {
@@ -1781,21 +1942,21 @@ static void paintUI(HDC dc) {
     // Key | Scale | Notes pill row
     RECT rkR = rootKeyBtnRect();
     bool keyDim = (p.scale == SC_FREE || p.scale == SC_CUSTOM);
-    roundRectFill(dc, rkR, 6, (g_hot == HOT_ROOT_KEY) ? C_CARD_HI : RGB(40, 35, 54), C_LINE);
+    roundRectFill(dc, rkR, 6, (g_hot == HOT_ROOT_KEY) ? C_CARD_HI : C_CARD, C_LINE);
     drawText(dc, rkR, keyDim ? L"--" : kNoteNames[p.rootKey % 12], keyDim ? C_MUTED : C_CREAM, g_fontBold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     RECT scR = scaleBtnRect();
-    roundRectFill(dc, scR, 6, (g_hot == HOT_SCALE) ? C_CARD_HI : RGB(40, 35, 54), (p.scale == SC_FREE) ? C_MINT : C_LINE);
+    roundRectFill(dc, scR, 6, (g_hot == HOT_SCALE) ? C_CARD_HI : C_CARD, (p.scale == SC_FREE) ? C_MINT : C_LINE);
     if (p.scale == SC_CUSTOM) {
         swprintf(buf, 64, L"Custom (%d)", countMaskBits(effectiveNoteMask(p)));
     } else {
-        swprintf(buf, 64, L"%s", kScaleName[p.scale]);
+        swprintf(buf, 64, L"%ls", kScaleName[p.scale]);
     }
     drawText(dc, scR, buf, (p.scale == SC_FREE) ? C_MINT : C_AMBER, g_fontSmall, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     RECT npR = notePoolBtnRect();
     bool poolOpen = (g_pop.open && g_pop.mode == POP_NOTE_POOL);
-    roundRectFill(dc, npR, 6, poolOpen ? RGB(64, 52, 42) : ((g_hot == HOT_NOTE_POOL) ? C_CARD_HI : RGB(42, 37, 58)), poolOpen ? C_AMBER : C_LINE);
+    roundRectFill(dc, npR, 6, poolOpen ? RGB(64, 52, 42) : ((g_hot == HOT_NOTE_POOL) ? C_CARD_HI : C_CARD), poolOpen ? C_AMBER : C_LINE);
     drawText(dc, npR, L"Notes", poolOpen ? C_AMBER : C_CREAM, g_fontTiny, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     const wchar_t* uLbl[3] = { L"Copy Pat", L"Paste", L"Undo" };
@@ -1803,7 +1964,7 @@ static void paintUI(HDC dc) {
     for (int i = 0; i < 3; ++i) {
         RECT ur = utilBtnRect(i);
         bool dim = (i == 1 && !g_hasClipboard) || (i == 2 && g_undoStack.empty());
-        roundRectFill(dc, ur, 6, (!dim && g_hot == uHot[i]) ? C_CARD_HI : RGB(37, 32, 48), C_LINE);
+        roundRectFill(dc, ur, 6, (!dim && g_hot == uHot[i]) ? C_CARD_HI : C_CARD, C_LINE);
         drawText(dc, ur, uLbl[i], dim ? RGB(92, 86, 108) : C_CREAM, g_fontTiny, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
@@ -1811,10 +1972,10 @@ static void paintUI(HDC dc) {
     RECT c3 = cardScopeRect();
     roundRectFill(dc, c3, 10, C_CARD, C_LINE);
     RECT c3t = { c3.left + 14, c3.top + 10, c3.right - 14, c3.top + 34 };
-    drawText(dc, c3t, L"Output Scope", C_CREAM, g_fontBold);
+    drawText(dc, c3t, L"Output waveform", C_CREAM, g_fontBold);
 
     RECT scBox = { c3.left + 14, c3.top + 42, c3.right - 14, c3.bottom - 34 };
-    roundRectFill(dc, scBox, 8, RGB(16, 14, 22), C_LINE);
+    roundRectFill(dc, scBox, 8, C_BG, C_LINE);
 
     int midY = (scBox.top + scBox.bottom) / 2;
     HPEN gridPen = CreatePen(PS_SOLID, 1, RGB(34, 30, 44));
@@ -1841,7 +2002,7 @@ static void paintUI(HDC dc) {
     RECT scHint = { c3.left + 14, c3.bottom - 28, c3.right - 14, c3.bottom - 6 };
     drawText(dc, scHint,
              isDrum(g_sel) ? L"Alt+Click: accent   Drag: paint"
-                           : L"Right-Click: piano   Drag up/dn or Wheel: pitch",
+                           : L"Right-click a note to edit pitch",
              C_MUTED, g_fontTiny, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     // ---- Floating Pitch-Glide Pill (during vertical drag on an active step) ----
@@ -1861,16 +2022,16 @@ static void paintUI(HDC dc) {
 
     // ---- Footer ----
     RECT foot = { 0, g_client.bottom - FOOT_H, g_client.right, g_client.bottom };
-    fill(dc, foot, RGB(16, 14, 22));
+    fill(dc, foot, C_BG);
     RECT ft = { 12, foot.top, g_client.right - 12, foot.bottom };
     if (g_toastText[0] && GetTickCount() < g_toastUntil) {
         drawText(dc, ft, g_toastText, C_MINT, g_fontSmall);
     } else {
         swprintf(buf, 128,
-            L"%s  |  Pat %s%s  |  Right-Click cell: Piano  |  Drag vertical / Wheel: Pitch  |  Ctrl+Z: Undo",
+            L"%ls  |  Pat %ls%ls  |  Right-Click cell: Piano  |  Drag vertical / Wheel: Pitch  |  Ctrl+Z: Undo",
             g_playing ? L"Playing" : L"Ready",
             patLbl[editPat],
-            p.songMode ? L" (Song A-D)" : L"");
+            p.songMode ? L" (Playlist)" : L"");
         drawText(dc, ft, buf, C_MUTED, g_fontTiny);
     }
 }
@@ -1912,6 +2073,8 @@ static void hitTestPopover(int x, int y, PopHot& hot, int& pc) {
 
 static void hitTest(int x, int y, Hot& hot, int& idx, int& step) {
     hot = HOT_NONE; idx = -1; step = -1;
+    if(inRect(bankRect(),x,y)){hot=HOT_BANK;return;}
+    for(int i=0;i<3;++i)if(inRect(editorRect(i),x,y)){hot=HOT_EDITOR;idx=i;return;}
     if (inRect(playRect(), x, y))   { hot = HOT_PLAY; return; }
     if (inRect(tempoRect(), x, y))  { hot = HOT_TEMPO; return; }
     if (inRect(swingRect(), x, y))  { hot = HOT_SWING; return; }
@@ -1924,13 +2087,13 @@ static void hitTest(int x, int y, Hot& hot, int& idx, int& step) {
     if (inRect(expRect(), x, y))    { hot = HOT_EXPORT; return; }
     if (inRect(masterRect(), x, y)) { hot = HOT_MASTER; return; }
 
-    for (int c = 0; c < MAXCH; ++c) {
+    for (int c = firstTrack(); c < lastTrack(); ++c) {
         if (inRect(railMuteRect(c), x, y)) { hot = HOT_RAIL_MUTE; idx = c; return; }
         if (inRect(railSoloRect(c), x, y)) { hot = HOT_RAIL_SOLO; idx = c; return; }
         if (inRect(chanRowRect(c), x, y))  { hot = HOT_CHANNEL; idx = c; return; }
     }
-    for (int c = 0; c < MAXCH; ++c) {
-        for (int s = 0; s < STEPS; ++s) {
+    for (int c = firstTrack(); c < lastTrack(); ++c) {
+        for (int s = 0; s < (g_proj.beats*4) * g_proj.pat[g_proj.curPat].bars; ++s) {
             if (inRect(cellRect(c, s), x, y)) { hot = HOT_STEP; idx = c; step = s; return; }
         }
     }
@@ -1979,23 +2142,47 @@ static void applySliderDrag(DragMode dm, int x) {
 //  File I/O (Backward-compatible RIBBON 1 & 2 + Offline WAV Export)
 // ---------------------------------------------------------------------------
 
-static bool loadProjectFromPath(const wchar_t* path) {
+#include "session_io.inl"
+
+static bool readProject(const wchar_t* path,Project& np) {
     FILE* f = _wfopen(path, L"r");
     if (!f) return false;
 
     wchar_t head[32] = L"";
     int version = 0;
-    if (fwscanf(f, L"%31s %d", head, &version) != 2 || wcscmp(head, L"RIBBON") != 0) {
+    if (fwscanf(f, L"%31ls %d", head, &version) != 2 || wcscmp(head, L"RIBBON") != 0 || version < 1 || version > 6) {
         fclose(f);
         return false;
     }
 
-    Project np;
     resetMixDefaults(np);
-    bool hasKeyLine = false;
+    bool hasKeyLine = false,complete=false;
     wchar_t key[32];
-    while (fwscanf(f, L"%31s", key) == 1) {
-        if (wcscmp(key, L"tempo") == 0) {
+    while (fwscanf(f, L"%31ls", key) == 1) {
+        if(!wcscmp(key,L"end")){complete=true;break;}
+        int extra=readExtra(f,key,np);
+        if(extra<0){fclose(f);return false;}
+        if(extra>0)continue;
+        if (wcscmp(key, L"sequence") == 0) {
+            wchar_t sequence[34]{};
+            if (fwscanf(f, L"%33ls", sequence) != 1 || !np.arrangement.assign(sequence)) {
+                fclose(f);
+                return false;
+            }
+        } else if (wcscmp(key, L"pack") == 0) {
+            int pack;
+            if (fwscanf(f, L"%d", &pack) == 1) np.soundPack = std::clamp(pack, 0, 4);
+        } else if (wcscmp(key, L"bus") == 0) {
+            float filter, punch;
+            if (fwscanf(f, L"%f %f", &filter, &punch) == 2) {
+                np.filter = std::clamp(filter, 0.f, 1.f);
+                np.punch = std::clamp(punch, 0.f, 1.f);
+            }
+        } else if (wcscmp(key, L"bars") == 0) {
+            int pattern, bars;
+            if (fwscanf(f, L"%d %d", &pattern, &bars) == 2 && pattern >= 0 && pattern < MAXPAT)
+                np.pat[pattern].bars = std::clamp(bars, 1, 2);
+        } else if (wcscmp(key, L"tempo") == 0) {
             int t = 92; if (fwscanf(f, L"%d", &t) == 1) np.tempo = std::clamp(t, 40, 240);
         } else if (wcscmp(key, L"swing") == 0) {
             double s = 0.0; if (fwscanf(f, L"%lf", &s) == 1) np.swing = (float)std::clamp(s, 0.0, 0.60);
@@ -2042,7 +2229,7 @@ static bool loadProjectFromPath(const wchar_t* path) {
                 if (pi >= 0 && pi < MAXPAT && ch >= 0 && ch < MAXCH) {
                     np.pat[pi].tr[ch].steps   = st;
                     np.pat[pi].tr[ch].accents = ac;
-                    for (int s = 0; s < STEPS; ++s) {
+                    for (int s = 0; s < (version >= 3 ? 2 * STEPS : STEPS); ++s) {
                         int o = 0;
                         if (fwscanf(f, L"%d", &o) == 1) np.pat[pi].tr[ch].off[s] = (signed char)std::clamp(o, MIN_OFF, MAX_OFF);
                     }
@@ -2057,7 +2244,7 @@ static bool loadProjectFromPath(const wchar_t* path) {
                     np.ch[idx].vol = (float)std::clamp(vol, 0.0, 1.0);
                     np.ch[idx].pan = (float)std::clamp(pan, -1.0, 1.0);
                     np.pat[0].tr[idx].steps = st;
-                    for (int s = 0; s < STEPS; ++s) {
+                    for (int s = 0; s < (version >= 3 ? 2 * STEPS : STEPS); ++s) {
                         int o = 0;
                         if (fwscanf(f, L"%d", &o) == 1) np.pat[0].tr[idx].off[s] = (signed char)std::clamp(o, MIN_OFF, MAX_OFF);
                     }
@@ -2067,14 +2254,59 @@ static bool loadProjectFromPath(const wchar_t* path) {
     }
     fclose(f);
 
+    if(version>=5 && !complete)return false;
     if (!hasKeyLine) np.customMask = buildScaleMask(np.scale, np.rootKey);
+    return true;
+}
+static bool loadProjectFromPath(const wchar_t* path) {
+    Project np{};
+    if(!readProject(path,np))return false;
     closePopover();
     pushUndo();
     EnterCriticalSection(&g_cs);
-    g_proj = np;
+    g_liveEngine.clearVoices();g_smpLeft=1;g_stepCursor=0;g_songPosition=0;
+    g_proj = std::move(np);
     LeaveCriticalSection(&g_cs);
-    setToast(L"Project loaded");
+    resetPickup();setToast(L"Project loaded");
     return true;
+}
+
+static bool serializeProject(FILE* f,const Project& p) {
+    fwprintf(f, L"RIBBON 6\n");
+    fwprintf(f, L"sequence %hs\n", p.arrangement.order);
+    if(!writeExtras(f,p)) return false;
+    fwprintf(f, L"pack %d\n", p.soundPack);
+    fwprintf(f, L"bus %.6f %.6f\n", p.filter, p.punch);
+    for (int i = 0; i < MAXPAT; ++i) fwprintf(f, L"bars %d %d\n", i, p.pat[i].bars);
+    fwprintf(f, L"tempo %d\n", p.tempo);
+    fwprintf(f, L"swing %.3f\n", p.swing);
+    fwprintf(f, L"scale %d\n", p.scale);
+    fwprintf(f, L"key %d %u\n", p.rootKey, p.customMask & 0xFFFu);
+    fwprintf(f, L"master %.3f\n", p.master);
+    fwprintf(f, L"fx %.3f %.3f\n", p.reverbMix, p.delayMix);
+    fwprintf(f, L"mode %d %d\n", p.curPat, p.songMode ? 1 : 0);
+    for (int c = 0; c < MAXCH; ++c) {
+        fwprintf(f, L"mix %d %d %d %.3f %.3f %.3f %.3f\n",
+                 c, p.ch[c].on ? 1 : 0, p.ch[c].solo ? 1 : 0,
+                 p.ch[c].vol, p.ch[c].pan, p.ch[c].tone, p.ch[c].decay);
+    }
+    for (int pi = 0; pi < MAXPAT; ++pi) {
+        for (int c = 0; c < MAXCH; ++c) {
+            fwprintf(f, L"pat %d %d %u %u", pi, c, p.pat[pi].tr[c].steps, p.pat[pi].tr[c].accents);
+            for (int s = 0; s < STEPS * 2; ++s) fwprintf(f, L" %d", (int)p.pat[pi].tr[c].off[s]);
+            fwprintf(f, L"\n");
+        }
+    }
+    fwprintf(f,L"end\n");
+    return !ferror(f);
+}
+static bool writeProject(const wchar_t* path,const Project& p) {
+    std::wstring temp=std::wstring(path)+L".tmp."+std::to_wstring(GetCurrentProcessId());
+    FILE* f=_wfopen(temp.c_str(),L"w"); if(!f)return false;
+    bool ok=serializeProject(f,p);
+    if(fclose(f)!=0)ok=false;
+    if(ok && MoveFileExW(temp.c_str(),path,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))return true;
+    DeleteFileW(temp.c_str());return false;
 }
 
 static void saveProject() {
@@ -2093,30 +2325,7 @@ static void saveProject() {
     Project p = g_proj;
     LeaveCriticalSection(&g_cs);
 
-    FILE* f = _wfopen(path, L"w");
-    if (!f) { MessageBoxW(g_main, L"Could not write project file.", L"Ribbon", MB_ICONWARNING); return; }
-
-    fwprintf(f, L"RIBBON 2\n");
-    fwprintf(f, L"tempo %d\n", p.tempo);
-    fwprintf(f, L"swing %.3f\n", p.swing);
-    fwprintf(f, L"scale %d\n", p.scale);
-    fwprintf(f, L"key %d %u\n", p.rootKey, p.customMask & 0xFFFu);
-    fwprintf(f, L"master %.3f\n", p.master);
-    fwprintf(f, L"fx %.3f %.3f\n", p.reverbMix, p.delayMix);
-    fwprintf(f, L"mode %d %d\n", p.curPat, p.songMode ? 1 : 0);
-    for (int c = 0; c < MAXCH; ++c) {
-        fwprintf(f, L"mix %d %d %d %.3f %.3f %.3f %.3f\n",
-                 c, p.ch[c].on ? 1 : 0, p.ch[c].solo ? 1 : 0,
-                 p.ch[c].vol, p.ch[c].pan, p.ch[c].tone, p.ch[c].decay);
-    }
-    for (int pi = 0; pi < MAXPAT; ++pi) {
-        for (int c = 0; c < MAXCH; ++c) {
-            fwprintf(f, L"pat %d %d %u %u", pi, c, p.pat[pi].tr[c].steps, p.pat[pi].tr[c].accents);
-            for (int s = 0; s < STEPS; ++s) fwprintf(f, L" %d", (int)p.pat[pi].tr[c].off[s]);
-            fwprintf(f, L"\n");
-        }
-    }
-    fclose(f);
+    if(!writeProject(path,p)){MessageBoxW(g_main,L"Project could not be saved.",L"Ribbon Studio",MB_ICONERROR);return;}
     setToast(L"Saved project (.rib)");
 }
 
@@ -2131,54 +2340,29 @@ static void openProject() {
     ofn.Flags       = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
     if (!GetOpenFileNameW(&ofn)) return;
     if (!loadProjectFromPath(path)) {
-        MessageBoxW(g_main, L"Could not open that Ribbon project.", L"Ribbon", MB_ICONWARNING);
+        MessageBoxW(g_main, L"Could not open that Ribbon project.", L"Ribbon Studio", MB_ICONWARNING);
     }
 }
 
-static void exportWav() {
-    wchar_t path[MAX_PATH] = L"ribbon_track.wav";
-    OPENFILENAMEW ofn = {};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner   = g_main;
-    ofn.lpstrFilter = L"Wave audio (*.wav)\0*.wav\0";
-    ofn.lpstrFile   = path;
-    ofn.nMaxFile    = MAX_PATH;
-    ofn.lpstrDefExt = L"wav";
-    ofn.Flags       = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
-    if (!GetSaveFileNameW(&ofn)) return;
-
-    EnterCriticalSection(&g_cs);
-    Project p = g_proj;
-    LeaveCriticalSection(&g_cs);
-
+static bool renderWave(const wchar_t* path,const Project& p) {
     std::unique_ptr<SynthEngine> eng(new SynthEngine());
-    const int numBars = 4;
-    const int totalSteps = numBars * STEPS;
+    eng->refreshMute(p);
+    std::vector<int> order;
+    for (int i = 0; i < (p.songMode ? p.arrangement.size : 4); ++i) {
+        int pat = p.songMode ? p.arrangement.pattern(i) : p.curPat;
+        for (int step = 0; step < (p.beats*4) * p.pat[pat].bars; ++step)
+            order.push_back(pat * 32 + step);
+    }
+    const int totalSteps = (int)order.size();
     int activeFrames = 0;
-    for (int s = 0; s < totalSteps; ++s) activeFrames += calcStepSamples(p.tempo, p.swing, s % STEPS);
+    for (int s = 0; s < totalSteps; ++s) activeFrames += calcStepSamples(p.tempo, p.swing, order[s] % 32);
     const int tailFrames = SR * 2;
     const int totalFrames = activeFrames + tailFrames;
 
-    std::vector<short> out((size_t)totalFrames * 2);
-    int curStep = 0;
-    int smpLeft = 0;
-    for (int i = 0; i < totalFrames; ++i) {
-        if (curStep < totalSteps && --smpLeft <= 0) {
-            int patIdx = p.songMode ? ((curStep / STEPS) % MAXPAT) : p.curPat;
-            eng->triggerStep(p, patIdx, curStep % STEPS);
-            smpLeft = calcStepSamples(p.tempo, p.swing, curStep % STEPS);
-            ++curStep;
-        }
-        double l = 0.0, r = 0.0;
-        eng->renderFrame(p, l, r, false);
-        out[(size_t)i * 2]     = (short)(std::clamp(l, -1.0, 1.0) * 32000.0);
-        out[(size_t)i * 2 + 1] = (short)(std::clamp(r, -1.0, 1.0) * 32000.0);
-    }
-
     FILE* f = _wfopen(path, L"wb");
-    if (!f) { MessageBoxW(g_main, L"Could not write WAV file.", L"Ribbon", MB_ICONWARNING); return; }
+    if(!f)return false;
 
-    unsigned dataBytes = (unsigned)(out.size() * sizeof(short));
+    unsigned dataBytes = 4u * totalFrames;
     unsigned riffSize  = 36u + dataBytes;
     unsigned fmtSize = 16, rate = SR, byteRate = SR * 4;
     unsigned short fmt = 1, chans = 2, align = 4, bits = 16;
@@ -2195,13 +2379,50 @@ static void exportWav() {
     fwrite(&bits, 2, 1, f);
     fwrite("data", 1, 4, f);
     fwrite(&dataBytes, 4, 1, f);
-    fwrite(out.data(), sizeof(short), out.size(), f);
-    fclose(f);
+    short out[4096];
+    int curStep = 0;
+    int smpLeft = 0;
+    for (int i = 0; i < totalFrames; ++i) {
+        if (curStep < totalSteps && --smpLeft <= 0) {
+            eng->triggerStep(p, order[curStep] / 32, order[curStep] % 32);
+            smpLeft = calcStepSamples(p.tempo, p.swing, order[curStep] % 32);
+            ++curStep;
+        }
+        double l = 0.0, r = 0.0;
+        eng->renderFrame(p, l, r, false);
+        out[(i % 2048) * 2]     = (short)(std::clamp(l, -1.0, 1.0) * 32000.0);
+        out[(i % 2048) * 2 + 1] = (short)(std::clamp(r, -1.0, 1.0) * 32000.0);
+        if (i % 2048 == 2047 || i + 1 == totalFrames) {
+            size_t count = 2 * (i % 2048 + 1);
+            if (fwrite(out, sizeof(short), count, f) != count) break;
+        }
+    }
+    bool failed = ferror(f) != 0;
+    if (fclose(f) != 0 || failed) {
+        return false;
+    }
 
-    setToast(p.songMode ? L"Exported 4-bar Song (A-D) WAV" : L"Exported 4-bar Pattern WAV", 3500);
-    MessageBoxW(g_main,
-                p.songMode ? L"WAV exported (Full Song A-D + FX tail)." : L"WAV exported (4 bars + FX tail).",
-                L"Ribbon 2.1", MB_OK | MB_ICONINFORMATION);
+    return true;
+}
+
+#include "bounce.inl"
+static void exportWav() {
+    wchar_t path[MAX_PATH] = L"ribbon_track.wav";
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner   = g_main;
+    ofn.lpstrFilter = L"Wave audio (*.wav)\0*.wav\0";
+    ofn.lpstrFile   = path;
+    ofn.nMaxFile    = MAX_PATH;
+    ofn.lpstrDefExt = L"wav";
+    ofn.Flags       = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if (!GetSaveFileNameW(&ofn)) return;
+
+    EnterCriticalSection(&g_cs);
+    Project p = g_proj;
+    LeaveCriticalSection(&g_cs);
+
+    startExport(path,p,0);
 }
 
 // ---------------------------------------------------------------------------
@@ -2237,12 +2458,51 @@ static void applyWin11DarkTitleBar(HWND hwnd) {
 //  Window Procedure
 // ---------------------------------------------------------------------------
 
+
+#include "studio_tools.inl"
+
+struct PaintSurface {
+    HDC dc{};HBITMAP bitmap{};HGDIOBJ original{};int width=0,height=0;
+    void release(){
+        if(dc && original)SelectObject(dc,original);
+        if(bitmap)DeleteObject(bitmap);
+        if(dc)DeleteDC(dc);
+        dc=nullptr;bitmap=nullptr;original=nullptr;width=height=0;
+    }
+    bool prepare(HDC target,int w,int h){
+        if(dc && w==width && h==height)return true;
+        release();dc=CreateCompatibleDC(target);bitmap=CreateCompatibleBitmap(target,w,h);
+        if(!dc || !bitmap){release();return false;}
+        original=SelectObject(dc,bitmap);width=w;height=h;return true;
+    }
+};
+static PaintSurface paintSurface;
 static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+    case WM_APP+12:
+        if(g_importThread.joinable())g_importThread.join();
+        if(g_imported){
+            pushUndo();EnterCriticalSection(&g_cs);auto& ch=g_proj.ch[(int)wp];ch.sample=std::move(g_imported);ch.reverse=false;ch.fitBeats=0;LeaveCriticalSection(&g_cs);
+            setToast(L"Sample loaded");g_dirty=true;
+        }else setToast(lp?L"Warp needs a sample longer than 40 ms and a length change between 0.25x and 4x":L"Unsupported WAV or sample longer than 30 seconds");
+        g_importBusy=false;return 0;
+    case WM_APP+13:g_dirty=true;setToast(L"Recovery snapshot failed");return 0;
+    case exportDone:setToast(wp?L"Export finished":L"Export failed. Check path, free space, encoder or existing stems folder.");return 0;
+    case MM_MIM_DATA:if((HMIDIIN)wp==g_midiIn)midiEvent((DWORD)lp);return 0;
+    case WM_DPICHANGED:{auto r=(RECT*)lp;SetWindowPos(hwnd,nullptr,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOZORDER|SWP_NOACTIVATE);return 0;}
+    case WM_COMMAND:
+        g_dirty=true;
+        if(workstationCommand(hwnd,LOWORD(wp))){redraw();return 0;}
+        if(producerCommand(hwnd,LOWORD(wp))){redraw();return 0;}
+        if (studioCommand(hwnd, LOWORD(wp))) { redraw(); return 0; }
+        break;
+    case masterError:
+        setToast(L"Master VST3 processing failed. Playback continues dry.",8000);return 0;
     case WM_CREATE:
+        SetMenu(hwnd, studioMenu());
         GetClientRect(hwnd, &g_client);
         applyWin11DarkTitleBar(hwnd);
-        SetTimer(hwnd, 1, 25, NULL);
+        SetTimer(hwnd, 1, 25, NULL);SetTimer(hwnd,2,60000,NULL);
         return 0;
 
     case WM_GETMINMAXINFO: {
@@ -2265,22 +2525,21 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 1;
 
     case WM_TIMER:
+        if(wp==2){autosave();return 0;}
+        if(wp==3){if(g_recording)capture(hwnd);return 0;}
         InvalidateRect(hwnd, NULL, FALSE);
         return 0;
 
+    case WM_PRINTCLIENT: paintUI((HDC)wp);return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(hwnd, &ps);
         int w = std::max(1L, g_client.right);
         int h = std::max(1L, g_client.bottom);
-        HDC mem = CreateCompatibleDC(dc);
-        HBITMAP bmp = CreateCompatibleBitmap(dc, w, h);
-        HGDIOBJ old = SelectObject(mem, bmp);
-        paintUI(mem);
-        BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, old);
-        DeleteObject(bmp);
-        DeleteDC(mem);
+        if(paintSurface.prepare(dc,w,h)){
+            paintUI(paintSurface.dc);
+            BitBlt(dc,0,0,w,h,paintSurface.dc,0,0,SRCCOPY);
+        }else paintUI(dc);
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -2391,6 +2650,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_LBUTTONDOWN: {
+        g_dirty=true;
         int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
         bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         bool alt   = (GetKeyState(VK_MENU)  & 0x8000) != 0;
@@ -2450,7 +2710,11 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         Hot hot; int idx, step;
         hitTest(x, y, hot, idx, step);
 
+        if(hot==HOT_TEMPO||hot==HOT_SWING||hot==HOT_SONG||hot==HOT_RAIL_MUTE||hot==HOT_RAIL_SOLO||
+           (hot>=HOT_VOL&&hot<=HOT_SOLO)||hot==HOT_MASTER||hot==HOT_DELAY||hot==HOT_REVERB||hot==HOT_SCALE||hot==HOT_ROOT_KEY)pushUndo();
         switch (hot) {
+        case HOT_BANK: closePopover();g_sel=firstTrack()?0:8;break;
+        case HOT_EDITOR: PostMessageW(hwnd,WM_COMMAND,idx==0?3305:idx==1?3306:3360,0);break;
         case HOT_PLAY:   togglePlay(); break;
         case HOT_SAVE:   saveProject(); break;
         case HOT_OPEN:   openProject(); break;
@@ -2466,17 +2730,18 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case HOT_SONG:
             EnterCriticalSection(&g_cs); g_proj.songMode = !g_proj.songMode; LeaveCriticalSection(&g_cs);
-            setToast(g_proj.songMode ? L"Song Mode ON (chains A -> B -> C -> D)" : L"Pattern Loop Mode");
+            setToast(g_proj.songMode ? L"Song Mode ON (plays your arrangement)" : L"Pattern Loop Mode");
             break;
         case HOT_PRESET:
             pushUndo();
             g_presetIdx = (g_presetIdx + 1) % kNumPresets;
             EnterCriticalSection(&g_cs);
             loadPreset(g_proj, g_presetIdx);
+            resetPickup();
             LeaveCriticalSection(&g_cs);
             {
                 wchar_t b[64];
-                swprintf(b, 64, L"Loaded preset: %s", kPresetNames[g_presetIdx]);
+                swprintf(b, 64, L"Loaded preset: %ls", kPresetNames[g_presetIdx]);
                 setToast(b);
             }
             break;
@@ -2564,7 +2829,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             LeaveCriticalSection(&g_cs);
             {
                 wchar_t b[64];
-                swprintf(b, 64, L"Key set to %s %s", kNoteNames[g_proj.rootKey], kScaleName[g_proj.scale]);
+                swprintf(b, 64, L"Key set to %ls %ls", kNoteNames[g_proj.rootKey], kScaleName[g_proj.scale]);
                 setToast(b);
             }
             break;
@@ -2576,7 +2841,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 wchar_t b[64];
                 if (g_proj.scale == SC_FREE) wcscpy(b, L"Scale: Free (all 12 notes unlocked)");
                 else if (g_proj.scale == SC_CUSTOM) swprintf(b, 64, L"Scale: Custom (%d notes) - click Notes to edit", countMaskBits(effectiveNoteMask(g_proj)));
-                else swprintf(b, 64, L"Scale: %s %s", kNoteNames[g_proj.rootKey], kScaleName[g_proj.scale]);
+                else swprintf(b, 64, L"Scale: %ls %ls", kNoteNames[g_proj.rootKey], kScaleName[g_proj.scale]);
                 setToast(b);
             }
             break;
@@ -2628,6 +2893,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_MBUTTONDOWN: {
+        g_dirty=true;
         int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
         if (g_pop.open) { closePopover(); redraw(); return 0; }
         Hot hot; int idx, step;
@@ -2647,6 +2913,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_RBUTTONDOWN: {
+        g_dirty=true;
         int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
 
         if (g_pop.open) {
@@ -2685,6 +2952,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_MOUSEWHEEL: {
+        g_dirty=true;
         int delta = GET_WHEEL_DELTA_WPARAM(wp);
         int dir = (delta > 0) ? 1 : -1;
         bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -2702,6 +2970,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         Hot hot; int idx, step;
         hitTest(pt.x, pt.y, hot, idx, step);
 
+        if(hot!=HOT_NONE && hot!=HOT_STEP)pushUndo();
         if (hot == HOT_TEMPO) {
             EnterCriticalSection(&g_cs);
             g_proj.tempo = std::clamp(g_proj.tempo + dir * 2, 40, 240);
@@ -2759,9 +3028,13 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_KEYDOWN: {
+        g_dirty=true;
         bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         bool shift = (GetKeyState(VK_SHIFT)   & 0x8000) != 0;
 
+        if (wp==VK_F7||wp==VK_F8||wp==VK_F9){producerCommand(hwnd,wp==VK_F7?3305:wp==VK_F8?3306:3312);redraw();return 0;}
+        if(ctrl && (wp=='Y'||(wp=='Z'&&shift))){performRedo();redraw();return 0;}
+        if (wp == VK_F6) { closePopover(); g_sel = firstTrack() ? 0 : 8; redraw(); return 0; }
         if (wp == VK_ESCAPE) {
             if (g_pop.open) { closePopover(); redraw(); return 0; }
             if (g_playing)  { togglePlay();   redraw(); return 0; }
@@ -2810,7 +3083,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (wp >= '1' && wp <= '8') { g_sel = (int)(wp - '1'); redraw(); return 0; }
         if (wp >= VK_F1 && wp <= VK_F4) {
-            EnterCriticalSection(&g_cs); g_proj.curPat = (int)(wp - VK_F1); LeaveCriticalSection(&g_cs);
+            EnterCriticalSection(&g_cs); g_proj.curPat = (int)(wp - VK_F1) + (shift ? 4 : 0); LeaveCriticalSection(&g_cs);
             redraw(); return 0;
         }
         if (wp == VK_TAB) {
@@ -2835,10 +3108,21 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
+    case WM_CLOSE:
+        if(g_exportBusy){setToast(L"Export is running. Close after the export finishes.");return 0;}
+        if(g_importBusy){setToast(L"Sample processing is running. Close when it finishes.");return 0;}
+        break;
     case WM_DESTROY:
-        KillTimer(hwnd, 1);
-        g_playing = false;
+        paintSurface.release();
+        KillTimer(hwnd, 1);KillTimer(hwnd,2);KillTimer(hwnd,3);
+        closeMidi();
+        if(g_recording)capture(hwnd);
+        if(g_exportThread.joinable())g_exportThread.join();
+        if(g_importThread.joinable())g_importThread.join();
+        if(g_saveThread.joinable())g_saveThread.join();
         shutdownAudioEngine();
+        masterInsert.reset();
+        g_playing = false;
         if (g_font)      DeleteObject(g_font);
         if (g_fontBold)  DeleteObject(g_fontBold);
         if (g_fontBig)   DeleteObject(g_fontBig);
@@ -2855,6 +3139,38 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 // ---------------------------------------------------------------------------
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show) {
+    if(cmdLine && wcsncmp(cmdLine,L"--bounce ",9)==0){
+        int count=0;
+        LPWSTR* args=CommandLineToArgvW(GetCommandLineW(),&count);
+        if(!args)return 2;
+        int status=2;
+        try{
+            if(count==4 || count==5){
+                auto input=fs::absolute(args[2]);
+                auto output=fs::absolute(args[3]);
+                std::error_code ec;
+                bool same=fs::exists(output) && fs::equivalent(input,output,ec);
+                Project song{};
+                if(!same && !_wcsicmp(output.extension().c_str(),L".wav") && readProject(input.c_str(),song))
+                    status=bounce(output,song,0,L"",count==5?fs::absolute(args[4]):fs::path{})?0:3;
+            }
+        }catch(const std::exception&){status=3;}
+        LocalFree(args);return status;
+    }
+    if(cmdLine && wcsncmp(cmdLine,L"--plugin-render ",16)==0){
+        int count=0;LPWSTR* args=CommandLineToArgvW(GetCommandLineW(),&count);
+        if(!args || count!=8){if(args)LocalFree(args);return 2;}
+        SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX);
+        HRESULT com=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+        int status=1;
+        try { status=plugin_render::render(args[2],args[3],args[4],std::clamp(_wtoi(args[5]),0,127),std::clamp(_wtoi(args[6]),40,240),wcscmp(args[7],L"instrument")==0); }
+        catch(const std::exception&) { status=7; }
+        if(SUCCEEDED(com))CoUninitialize();
+        LocalFree(args);return status;
+    }
+    MasterComApartment uiApartment;
+    INITCOMMONCONTROLSEX controls = {sizeof(controls), ICC_BAR_CLASSES};
+    InitCommonControlsEx(&controls);
     enableDpiAwareness();
     InitializeCriticalSection(&g_cs);
     loadPreset(g_proj, 0);
@@ -2892,8 +3208,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show) {
     RegisterClassExW(&wc);
 
     RECT wr = { 0, 0, WIN_W, WIN_H };
-    AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
-    g_main = CreateWindowExW(0, L"RibbonStudioWindow", L"Ribbon 2.1",
+    AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, TRUE);
+    g_main = CreateWindowExW(0, L"RibbonStudioWindow", L"Ribbon Studio",
                              WS_OVERLAPPEDWINDOW,
                              CW_USEDEFAULT, CW_USEDEFAULT,
                              wr.right - wr.left, wr.bottom - wr.top,

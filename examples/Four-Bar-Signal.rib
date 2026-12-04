@@ -1,0 +1,79 @@
+RIBBON 6
+sequence AAAE
+tempo 120
+meter 4
+swing 0
+mode 0 1
+master 0.78
+fx 0.16 0.12
+touch 0 0 0 107 0
+touch 0 0 6 107 0
+touch 0 0 8 107 0
+pat 0 0 321 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+touch 0 1 4 92 0
+touch 0 1 12 92 0
+pat 0 1 4112 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+touch 0 2 0 80 0
+touch 0 2 2 64 0
+touch 0 2 4 80 0
+touch 0 2 6 64 0
+touch 0 2 8 80 0
+touch 0 2 10 64 0
+touch 0 2 12 80 0
+touch 0 2 14 64 0
+pat 0 2 21845 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+touch 0 4 0 98 6
+touch 0 4 8 90 4
+touch 0 4 12 94 3
+pat 0 4 4353 0 0 0 0 0 0 0 0 0 -5 0 0 0 -2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+touch 0 5 0 96 8
+voice 0 5 0 3 88 8
+voice 0 5 0 7 88 8
+touch 0 5 8 88 4
+voice 0 5 8 -2 80 4
+voice 0 5 8 2 80 4
+touch 0 5 12 94 4
+voice 0 5 12 2 86 4
+voice 0 5 12 5 86 4
+pat 0 5 4353 0 0 0 0 0 0 0 0 0 -5 0 0 0 -2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+touch 4 0 0 107 0
+touch 4 0 6 107 0
+touch 4 0 8 107 0
+pat 4 0 321 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+touch 4 1 4 92 0
+touch 4 1 12 92 0
+touch 4 1 14 92 0
+touch 4 1 15 92 0
+pat 4 1 53264 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+touch 4 2 0 80 0
+touch 4 2 2 64 0
+touch 4 2 4 80 0
+touch 4 2 6 64 0
+touch 4 2 8 80 0
+touch 4 2 10 64 0
+touch 4 2 12 80 0
+touch 4 2 14 64 0
+pat 4 2 21845 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+touch 4 4 0 98 6
+touch 4 4 8 90 4
+touch 4 4 12 94 3
+pat 4 4 4353 0 0 0 0 0 0 0 0 0 -5 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+touch 4 5 0 96 8
+voice 4 5 0 3 88 8
+voice 4 5 0 7 88 8
+touch 4 5 8 88 4
+voice 4 5 8 -2 80 4
+voice 4 5 8 2 80 4
+touch 4 5 12 94 4
+voice 4 5 12 10 86 4
+voice 4 5 12 14 86 4
+pat 4 5 4353 0 0 0 0 0 0 0 0 0 -5 0 0 0 7 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+gainstep 4 5 8 0
+gainstep 4 5 9 14
+gainstep 4 5 10 29
+gainstep 4 5 11 43
+gainstep 4 5 12 57
+gainstep 4 5 13 71
+gainstep 4 5 14 86
+gainstep 4 5 15 100
+end

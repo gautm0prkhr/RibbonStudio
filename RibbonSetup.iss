@@ -1,7 +1,7 @@
-#define MyAppName "Ribbon 2.0"
-#define MyAppVersion "2.0.0"
+#define MyAppName "Ribbon Studio"
+#define MyAppVersion "4.3.0"
 #define MyAppPublisher "Ribbon Audio"
-#define MyAppExeName "Ribbon.exe"
+#define MyAppExeName "RibbonStudio.exe"
 
 [Setup]
 AppId={{8E9B7D21-6C4A-4A9F-B92D-1F8E5C3A2026}
@@ -14,7 +14,7 @@ DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=dist
-OutputBaseFilename=RibbonSetup
+OutputBaseFilename=RibbonStudioSetup
 SetupIconFile=ribbon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/ultra64
@@ -29,10 +29,11 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "fileassoc"; Description: "Associate .rib project files with Ribbon 2.0"; GroupDescription: "File Associations:"
+Name: "fileassoc"; Description: "Associate .rib project files with Ribbon Studio"; GroupDescription: "File Associations:"
 
 [Files]
-Source: "dist\Ribbon.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "vendor\vst3\LICENSE.txt"; DestDir: "{app}"; DestName: "Third-Party-Notice.txt"; Flags: ignoreversion
+Source: "dist\RibbonStudio.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "ribbon.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README.txt"; DestDir: "{app}"; Flags: ignoreversion
 
@@ -42,7 +43,7 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilen
 
 [Registry]
 Root: HKA; Subkey: "Software\Classes\.rib"; ValueType: string; ValueName: ""; ValueData: "RibbonProjectFile"; Flags: uninsdeletevalue; Tasks: fileassoc
-Root: HKA; Subkey: "Software\Classes\RibbonProjectFile"; ValueType: string; ValueName: ""; ValueData: "Ribbon 2.0 Project"; Flags: uninsdeletekey; Tasks: fileassoc
+Root: HKA; Subkey: "Software\Classes\RibbonProjectFile"; ValueType: string; ValueName: ""; ValueData: "Ribbon Studio Project"; Flags: uninsdeletekey; Tasks: fileassoc
 Root: HKA; Subkey: "Software\Classes\RibbonProjectFile\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\ribbon.ico,0"; Tasks: fileassoc
 Root: HKA; Subkey: "Software\Classes\RibbonProjectFile\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: fileassoc
 
